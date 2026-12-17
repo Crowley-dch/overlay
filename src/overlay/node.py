@@ -32,9 +32,8 @@ from overlay.transport.frame import (
     MessageType,
 )
 from overlay.transport.rpc import (
-    ConnectionBroken,
-    RequestTimeout,
     RpcClient,
+    RpcError,
 )
 from overlay.transport.server import Server
 
@@ -287,7 +286,7 @@ class Node:
                     expected_response_types={MessageType.PONG},
                 )
                 return response.msg_type == MessageType.PONG
-            except (RequestTimeout, ConnectionBroken):
+            except RpcError:
                 return False
             finally:
                 await rpc.stop()
@@ -736,7 +735,7 @@ class Node:
                 if response.msg_type == MessageType.TUNNEL_BUILD_OK:
                     return True
                 return False
-            except (RequestTimeout, ConnectionBroken):
+            except RpcError:
                 return False
             finally:
                 await rpc.stop()
@@ -1047,7 +1046,7 @@ class Node:
                         flags=FrameFlags.IS_RESPONSE,
                     )
                 )
-            except (RequestTimeout, ConnectionBroken) as e:
+            except RpcError as e:
                 await self._send_error(conn, frame, f"relay: {e}")
             finally:
                 await rpc.stop()

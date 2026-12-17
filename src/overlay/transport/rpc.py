@@ -9,12 +9,23 @@ from overlay.transport.connection import (
     ConnectionClosed,
     ConnectionTimeout,
 )
-from overlay.transport.frame import Frame, FrameError, MessageType
-
+from overlay.transport.frame import Frame, FrameError, FrameFlags, MessageType
 
 class RpcError(Exception):
     pass
 
+class RemoteRpcError(RpcError):
+    """Пир вернул ошибку для конкретного запроса."""
+
+    def __init__(self, frame: Frame) -> None:
+        self.request_id = frame.request_id
+        self.payload = frame.payload
+        message = frame.payload[:512].decode(
+            "utf-8", errors="replace"
+        )
+        super().__init__(
+            message or "Удалённый узел вернул ошибку"
+        )
 
 class RequestTimeout(RpcError):
     pass
@@ -77,41 +88,52 @@ class RpcClient:
             raise ConnectionBroken("RPC закрыт")
 
         request_id = secrets.token_bytes(16)
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future = loop.create_future()
-        deadline = loop.time() + (timeout if timeout is not None else self._timeout)
-
-        self._pending[request_id] = _Pending(
-            request_id=request_id,
-            future=future,
-            expected_types=frozenset(expected_response_types or ()),
-            deadline=deadline,
-        )
 
         frame = Frame(
             msg_type=msg_type,
             request_id=request_id,
             payload=payload,
         )
-        try:
-            await self._conn.send(frame)
-        except (ConnectionClosed, ConnectionTimeout) as e:
-            self._pending.pop(request_id, None)
-            if not future.done():
-                future.set_exception(ConnectionBroken(str(e)))
-            raise ConnectionBroken(str(e)) from e
+
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future = loop.create_future()
+        deadline = loop.time() + (
+            timeout if timeout is not None else self._timeout
+        )
+
+        self._pending[request_id] = _Pending(
+            request_id=request_id,
+            future=future,
+            expected_types=frozenset(
+                expected_response_types or ()
+            ),
+            deadline=deadline,
+        )
 
         try:
+            await self._conn.send(frame)
+
             return await asyncio.wait_for(
                 future,
                 timeout=timeout if timeout is not None else self._timeout,
             )
+
+        except (ConnectionClosed, ConnectionTimeout) as e:
+            raise ConnectionBroken(str(e)) from e
+
         except asyncio.TimeoutError as e:
-            self._pending.pop(request_id, None)
             raise RequestTimeout(
                 f"Нет ответа на request_id={request_id.hex()[:8]}"
             ) from e
 
+        finally:
+            self._pending.pop(request_id, None)
+
+            if not future.done():
+                future.cancel()
+            elif not future.cancelled():
+                # Чтение могло завершиться ошибкой ещё во время send().
+                future.exception()
     async def _reader_loop(self) -> None:
         try:
             while True:
@@ -127,14 +149,27 @@ class RpcClient:
             self._fail_all(ConnectionBroken(f"Неожиданная ошибка: {e}"))
 
     def _dispatch(self, frame: Frame) -> None:
-        pending = self._pending.pop(frame.request_id, None)
-        if pending is None:
-            return
-        if pending.expected_types and int(frame.msg_type) not in pending.expected_types:
-            return
-        if not pending.future.done():
-            pending.future.set_result(frame)
+        pending = self._pending.get(frame.request_id)
 
+        if pending is None or pending.future.done():
+            return
+
+        if (
+            frame.msg_type == MessageType.ERROR
+            or frame.flags & FrameFlags.IS_ERROR
+        ):
+            pending.future.set_exception(
+                RemoteRpcError(frame)
+            )
+            return
+
+        if (
+            pending.expected_types
+            and int(frame.msg_type) not in pending.expected_types
+        ):
+            return
+
+        pending.future.set_result(frame)
     def _fail_all(self, exc: Exception) -> None:
         for pending in list(self._pending.values()):
             if not pending.future.done():

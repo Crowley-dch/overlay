@@ -5,6 +5,7 @@ from overlay.transport.connection import (
 )
 from overlay.transport.rpc import (
     ConnectionBroken,
+    RemoteRpcError,
     RequestTimeout,
     RpcClient,
     RpcError,
@@ -18,6 +19,7 @@ __all__ = [
     "ConnectionBroken",
     "ConnectionClosed",
     "ConnectionTimeout",
+    "RemoteRpcError",
     "RequestTimeout",
     "RpcClient",
     "RpcError",

@@ -190,19 +190,25 @@ def test_secure_find_node_rejects_bad_request(tmp_path: Path):
         b = Node(_config(tmp_path / "b"))
         await a.start()
         await b.start()
+
         try:
             from overlay.transport.frame import MessageType
-            from overlay.transport.rpc import RequestTimeout, RpcClient
+            from overlay.transport.rpc import RemoteRpcError, RpcClient
             from overlay.transport.secure import SecureConnection
 
             secure = await SecureConnection.initiate(
-                b.host, b.port, a.identity, connect_timeout=1.0
+                b.host,
+                b.port,
+                a.identity,
+                connect_timeout=1.0,
             )
+
             try:
                 rpc = RpcClient(secure, default_timeout=1.0)
                 await rpc.start()
+
                 try:
-                    try:
+                    with pytest.raises(RemoteRpcError) as error:
                         await rpc.request(
                             MessageType.FIND_NODE_REQUEST,
                             payload=b"not json",
@@ -210,21 +216,21 @@ def test_secure_find_node_rejects_bad_request(tmp_path: Path):
                                 MessageType.FIND_NODE_RESPONSE
                             },
                         )
-                        raised = False
-                    except RequestTimeout:
-                        raised = True
-                    assert raised
+
+                    assert error.value.payload
+
                 finally:
                     await rpc.stop()
+
             finally:
                 secure.close()
                 await secure.wait_closed()
+
         finally:
             await a.stop()
             await b.stop()
 
     _run(scenario())
-
 
 def test_find_node_rejects_spoofed_sender_before_routing_update(tmp_path: Path):
     from overlay.transport.frame import Frame, FrameFlags, MessageType

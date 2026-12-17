@@ -8,6 +8,7 @@ from overlay.config import Config
 from overlay.crypto.handshake import InitiatorHandshake
 from overlay.node import Node
 from overlay.transport.frame import Frame, MessageType
+from overlay.transport.rpc import RemoteRpcError
 from overlay.transport.secure import SecureConnection
 from overlay.tunnel import (
     TunnelState,
@@ -175,16 +176,13 @@ def test_e2e_rejects_plaintext_in_encrypted_frame(tmp_path: Path):
                 ).encode()
             )
 
-            try:
+            with pytest.raises(RemoteRpcError):
                 await a.send_via_tunnel(
                     secure_tunnel.tunnel_id,
                     fake_payload,
                     encrypted=True,
+                    timeout=3.0,
                 )
-                raised = False
-            except Exception:
-                raised = True
-            assert raised
         finally:
             await _stop_network(nodes)
 
@@ -210,7 +208,10 @@ def test_recovery_after_relay_failure(tmp_path: Path):
             await relay_node.stop()
             stopped.append(relay_node)
 
-            response = await secure_tunnel.send_message(b"after-recovery")
+            response = await asyncio.wait_for(
+                secure_tunnel.send_message(b"after-recovery"),
+                timeout=5.0,
+            )
             assert response == b"delivered:after-recovery"
             assert secure_tunnel.tunnel_id != old_tunnel_id
             assert secure_tunnel.session_id != old_session_id

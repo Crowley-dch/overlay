@@ -1,12 +1,16 @@
 import asyncio
-import secrets
+from unittest.mock import AsyncMock
+
+import pytest
 
 from overlay.transport.connection import Connection
 from overlay.transport.frame import Frame, FrameFlags, MessageType
-from overlay.transport.rpc import RpcClient, RequestTimeout
+from overlay.transport.rpc import (
+    RemoteRpcError,
+    RequestTimeout,
+    RpcClient,
+)
 from overlay.transport.server import Server, echo_ping_handler
-
-
 def _run(coro):
     return asyncio.run(coro)
 
@@ -38,7 +42,7 @@ def test_request_returns_matching_response():
     _run(scenario())
 
 
-def test_response_with_unknown_request_id_is_ignored():
+def test_wrong_type_alone_times_out():
     async def scenario():
         server = Server("127.0.0.1", 0, echo_ping_handler)
         await server.start()
@@ -94,5 +98,127 @@ def test_parallel_requests_are_correlated():
                 await conn.wait_closed()
         finally:
             await server.stop()
+
+    _run(scenario())
+@pytest.mark.parametrize(
+    "kind, flags",
+    [
+        (MessageType.ERROR, FrameFlags.NONE),
+        (MessageType.PONG, FrameFlags.IS_ERROR),
+    ],
+)
+def test_rpc_error_is_immediate(kind, flags):
+    async def scenario():
+        conn = AsyncMock(spec=Connection)
+        rpc = RpcClient(conn, default_timeout=10.0)
+
+        async def send(req):
+            rpc._dispatch(
+                Frame(
+                    kind,
+                    req.request_id,
+                    b"bad",
+                    flags=FrameFlags.IS_RESPONSE | flags,
+                )
+            )
+
+        conn.send.side_effect = send
+
+        with pytest.raises(RemoteRpcError) as error:
+            await asyncio.wait_for(
+                rpc.request(
+                    MessageType.PING,
+                    expected_response_types={MessageType.PONG},
+                ),
+                timeout=1.0,
+            )
+
+        assert error.value.payload == b"bad"
+        assert not rpc._pending
+
+    _run(scenario())
+
+
+def test_unrelated_frames_do_not_consume_request():
+    async def scenario():
+        conn = AsyncMock(spec=Connection)
+        rpc = RpcClient(conn, default_timeout=1.0)
+
+        async def send(req):
+            rid = req.request_id
+            other = bytes([rid[0] ^ 1]) + rid[1:]
+            flags = FrameFlags.IS_RESPONSE
+
+            rpc._dispatch(
+                Frame(MessageType.ERROR, other, flags=flags)
+            )
+
+            rpc._dispatch(
+                Frame(
+                    MessageType.FIND_NODE_RESPONSE,
+                    rid,
+                    flags=flags,
+                )
+            )
+
+            rpc._dispatch(
+                Frame(
+                    MessageType.PONG,
+                    rid,
+                    b"ok",
+                    flags=flags,
+                )
+            )
+
+        conn.send.side_effect = send
+
+        result = await rpc.request(
+            MessageType.PING,
+            expected_response_types={MessageType.PONG},
+        )
+
+        assert result.payload == b"ok"
+        assert not rpc._pending
+
+    _run(scenario())
+
+
+def test_silent_peer_times_out():
+    async def scenario():
+        rpc = RpcClient(AsyncMock(spec=Connection))
+
+        with pytest.raises(RequestTimeout):
+            await rpc.request(
+                MessageType.PING,
+                timeout=0.1,
+            )
+
+        assert not rpc._pending
+
+    _run(scenario())
+
+
+def test_cancel_removes_pending_request():
+    async def scenario():
+        conn = AsyncMock(spec=Connection)
+        rpc = RpcClient(conn, default_timeout=10.0)
+        sent = asyncio.Event()
+
+        async def send(req):
+            sent.set()
+
+        conn.send.side_effect = send
+
+        task = asyncio.create_task(
+            rpc.request(MessageType.PING)
+        )
+
+        await asyncio.wait_for(sent.wait(), timeout=1.0)
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert not rpc._pending
 
     _run(scenario())
