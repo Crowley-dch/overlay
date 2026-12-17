@@ -1,0 +1,7 @@
+run,scheme,n,k,alpha,r,startup_duration,converged,convergence_success_rate,criterion_80pct,contacts_below_n_minus_1_ratio,sample_lookups_found,sample_lookups_count,lookup_success_rate,lookup_dur_mean,lookup_dur_median,lookup_dur_p95,lookup_iter_mean,lookup_iter_median,lookup_rpc_mean,store_failure_rate,store_failure_dur_median,relay_recovery_rate,relay_recovery_dur_median,message_success_rate,message_dur_mean,message_dur_median,no_seed_success_rate
+scale-multi-seed-n20-20261108-125235,multi-seed,20,4,3,3,0.6799,True,1.0000,True,1.0000,12,12,1.0000,0.0329,0.0294,0.0572,2.0000,2.0000,5.5000,1.0000,0.0075,0.0000,,0.0000,,,1.0000
+scale-ring-n20-20261108-125104,ring,20,4,3,3,0.6186,True,1.0000,True,1.0000,16,16,1.0000,0.0286,0.0257,0.0433,2.0000,2.0000,5.7000,1.0000,0.0071,0.0000,,0.0000,,,1.0000
+scale-star-n10-20261108-125013,star,10,4,3,3,0.2178,True,1.0000,False,0.4000,2,2,1.0000,0.0211,0.0197,,2.0000,2.0000,4.8000,1.0000,0.0082,0.0000,,0.0000,,,1.0000
+scale-star-n20-20261108-125032,star,20,4,3,3,0.8361,True,1.0000,True,1.0000,11,11,1.0000,0.0267,0.0217,0.0438,2.0667,2.0000,5.5333,1.0000,0.0140,0.0000,,0.0000,,,1.0000
+scale-star-n20-20261108-125626,star,20,4,3,3,0.6248,True,1.0000,True,1.0000,12,12,1.0000,0.0308,0.0243,0.0596,2.0667,2.0000,5.4667,1.0000,0.0045,0.0000,,0.0000,,,1.0000
+scale-tree-n20-20261108-125135,tree,20,4,3,3,0.5354,True,1.0000,True,1.0000,12,12,1.0000,0.0274,0.0247,0.0410,2.0333,2.0000,5.6333,1.0000,0.0071,0.0000,,0.0000,,,0.9000

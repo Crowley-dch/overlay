@@ -11,6 +11,11 @@ node:
   port: 9000
   state_dir: "data/node-0"
 
+dht:
+  k: 4
+  alpha: 3
+  replication_factor: 3
+
 logging:
   level: "INFO"
   format: "%(asctime)s %(levelname)s %(name)s: %(message)s"
