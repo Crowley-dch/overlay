@@ -161,6 +161,24 @@ def test_send_file_end_to_end(tmp_path: Path):
     _run(scenario())
 
 
+def test_configured_limits_and_incomplete_transfer_cleanup(tmp_path):
+    from overlay.config import FileConfig
+
+    cfg = FileConfig(max_file_size=6, chunk_size=4, transfer_timeout=5)
+    receiver = FileReceiver(tmp_path, cfg)
+    file_id = secrets.token_bytes(16)
+    oversized = encode_app_meta(file_id, "x", 7, "0" * 64, 2)
+    assert receiver.handle(oversized) == b"error:size"
+    meta = encode_app_meta(file_id, "x", 6, "0" * 64, 2)
+    assert receiver.handle(meta) == b"ok"
+    assert receiver.handle(encode_app_chunk(file_id, 0, b"12345")).startswith(b"error:")
+    assert receiver.handle(encode_app_chunk(file_id, 0, b"1234")) == b"ok"
+    receiver._incoming[file_id].last_activity -= 6
+    receiver.cleanup()
+    assert receiver.handle(encode_app_chunk(file_id, 1, b"56")) == b"error:no file_meta"
+    assert not (tmp_path / "x").exists()
+
+
 def test_send_empty_file(tmp_path: Path):
     async def scenario():
         nodes = await _start_network(tmp_path, 4)

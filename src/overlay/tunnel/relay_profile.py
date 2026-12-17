@@ -18,6 +18,7 @@ class RelayProfile:
     last_seen: float = 0.0
     subnet: str = ""
     samples: int = 0
+    failure_threshold: int = 2
 
     def record_success(self, latency: float) -> None:
         self.samples += 1
@@ -44,7 +45,7 @@ class RelayProfile:
     def score(self) -> float:
         if self.samples < MIN_SAMPLES_FOR_RATING:
             return 0.5
-        if self.consecutive_failures >= 2:
+        if self.consecutive_failures >= self.failure_threshold:
             return 0.0
         base = self.ema_success
         if self.ema_latency > 0.0:
@@ -67,15 +68,17 @@ class RelayProfile:
 
 
 class RelayProfileStore:
-    def __init__(self) -> None:
+    def __init__(self, failure_threshold: int = 2) -> None:
+        self._failure_threshold = failure_threshold
         self._profiles: dict[bytes, RelayProfile] = {}
 
     def get(self, node_id: bytes) -> RelayProfile:
         p = self._profiles.get(node_id)
         if p is None:
-            p = RelayProfile(node_id=node_id)
+            p = RelayProfile(node_id=node_id, failure_threshold=self._failure_threshold)
             self._profiles[node_id] = p
         return p
+
 
     def record_success(self, node_id: bytes, latency: float) -> None:
         self.get(node_id).record_success(latency)

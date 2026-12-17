@@ -4,14 +4,18 @@ import hashlib
 import json
 import logging
 import secrets
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-log = logging.getLogger(__name__)
+from overlay.config import (
+    CHUNK_SIZE,
+    DEFAULT_TIMEOUT,
+    MAX_FILE_SIZE,
+    FileConfig,
+)
 
-CHUNK_SIZE = 12 * 1024
-MAX_FILE_SIZE = 5 * 1024 * 1024
-DEFAULT_TIMEOUT = 60.0
+log = logging.getLogger(__name__)
 
 
 class FileError(Exception):
@@ -112,13 +116,15 @@ class _IncomingFile:
     meta: FileMeta
     buffer: list[bytes | None]
     received_chunks: int = 0
+    last_activity: float = field(default_factory=time.monotonic)
 
     def is_complete(self) -> bool:
         return self.received_chunks == self.meta.chunks
 
 
 class FileSender:
-    def __init__(self, secure_tunnel) -> None:
+    def __init__(self, secure_tunnel, config: FileConfig | None = None) -> None:
+        self._config = config or FileConfig()
         self._tunnel = secure_tunnel
 
     async def send_file(
@@ -130,15 +136,17 @@ class FileSender:
         p = Path(path)
         if not p.exists() or not p.is_file():
             raise FileError(f"Файл не найден: {p}")
-        raw = p.read_bytes()
-        if len(raw) > MAX_FILE_SIZE:
+        with p.open("rb") as stream:
+            raw = stream.read(self._config.max_file_size + 1)
+        if len(raw) > self._config.max_file_size:
             raise FileError(
-                f"Размер {len(raw)} > максимум {MAX_FILE_SIZE}"
+                f"Размер {len(raw)} > максимум {self._config.max_file_size}"
             )
 
         digest = hashlib.sha256(raw).hexdigest()
         file_id = secrets.token_bytes(16)
-        chunks_total = (len(raw) + CHUNK_SIZE - 1) // CHUNK_SIZE
+        chunk_size = self._config.chunk_size
+        chunks_total = (len(raw) + chunk_size - 1) // chunk_size
 
         meta = FileMeta(
             file_id=file_id,
@@ -157,8 +165,8 @@ class FileSender:
             raise FileError(f"Получатель отклонил meta: {ack!r}")
 
         for i in range(chunks_total):
-            start = i * CHUNK_SIZE
-            end = min(start + CHUNK_SIZE, len(raw))
+            start = i * chunk_size
+            end = min(start + chunk_size, len(raw))
             chunk = raw[start:end]
             ack = await self._tunnel.send_message(
                 encode_app_chunk(file_id, i, chunk)
@@ -181,13 +189,23 @@ class FileSender:
         return meta
 
 
+
+
 class FileReceiver:
-    def __init__(self, output_dir: str | Path) -> None:
+    def __init__(self, output_dir: str | Path, config: FileConfig | None = None) -> None:
+        self._config = config or FileConfig()
         self._dir = Path(output_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
         self._incoming: dict[bytes, _IncomingFile] = {}
 
+    def cleanup(self) -> None:
+        cutoff = time.monotonic() - self._config.transfer_timeout
+        for file_id, state in list(self._incoming.items()):
+            if state.last_activity <= cutoff:
+                del self._incoming[file_id]
+
     def handle(self, payload: bytes) -> bytes:
+        self.cleanup()
         try:
             data = decode_app_payload(payload)
         except FileError as e:
@@ -223,11 +241,12 @@ class FileReceiver:
             return b"error:bad file_id"
         if not isinstance(name, str) or "/" in name or name.startswith("."):
             return b"error:unsafe name"
-        if size < 0 or size > MAX_FILE_SIZE:
+        if size < 0 or size > self._config.max_file_size:
             return b"error:size"
         if not isinstance(sha, str) or len(sha) != 64:
             return b"error:sha format"
-        if chunks < 0 or chunks > (MAX_FILE_SIZE // CHUNK_SIZE) + 1:
+        expected_chunks = (size + self._config.chunk_size - 1) // self._config.chunk_size
+        if chunks != expected_chunks:
             return b"error:chunks"
         if file_id in self._incoming:
             return b"error:duplicate file_id"
@@ -258,8 +277,10 @@ class FileReceiver:
             return b"error:no file_meta"
         if index < 0 or index >= state.meta.chunks:
             return b"error:index"
-        if len(chunk) > CHUNK_SIZE:
-            return b"error:chunk too large"
+        remaining = state.meta.size - index * self._config.chunk_size
+        if len(chunk) != min(remaining, self._config.chunk_size):
+            return b"error:chunk size"
+        state.last_activity = time.monotonic()
 
         if state.buffer[index] is None:
             state.received_chunks += 1

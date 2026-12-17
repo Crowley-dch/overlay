@@ -317,10 +317,11 @@ async def _store_failure_series(
 async def _relay_failure_series(
     nodes: list[Node],
     count: int = 5,
+    relay_count: int = 3,
 ) -> list[dict]:
     results: list[dict] = []
     for attempt in range(count):
-        if len(nodes) < 6:
+        if len(nodes) < relay_count + 3:
             break
         initiator = secrets.choice(nodes)
         destination_candidates = [
@@ -331,7 +332,7 @@ async def _relay_failure_series(
         destination = secrets.choice(destination_candidates)
         try:
             secure = await initiator.open_secure_tunnel(
-                destination.self_contact(), relay_count=3
+                destination.self_contact(), relay_count=relay_count
             )
         except Exception as e:
             results.append({"attempt": attempt, "error": str(e)})
@@ -343,9 +344,10 @@ async def _relay_failure_series(
             results.append({"attempt": attempt, "error": "no relays"})
             continue
 
-        relay = route.relays[1]
+        relay = route.relays[min(1, len(route.relays) - 1)]
         relay_node = next(n for n in nodes if n.node_id == relay.node_id)
         await relay_node.stop()
+
 
         started = time.monotonic()
         try:
@@ -481,14 +483,15 @@ async def run(
 
         lookups = await _lookup_series(nodes, count=lookup_count)
 
-        messages = await _message_series(nodes, count=30)
+        messages = await _message_series(
+            nodes, count=30, relay_count=cfg.tunnel.relay_count
+        )
 
         relay_failures = await _relay_failure_series(
-            nodes, count=relay_failures_count
+            nodes, count=relay_failures_count, relay_count=cfg.tunnel.relay_count
         )
 
         no_seed = await _no_seed_check(nodes, plan)
-
         store_failures = await _store_failure_series(
             nodes, count=store_failures_count
         )
@@ -516,7 +519,7 @@ async def run(
         "node_ids": [c.node_id_hex for c in [node.self_contact() for node in nodes]],
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "lookup_count_target": lookup_count,
-        "relay_count_default": 3,
+        "relay_count_default": cfg.tunnel.relay_count,
         "message_count_target": 30,
         "store_failure_target": 5,
         "relay_failure_target": 5,

@@ -98,20 +98,24 @@ class Node:
         self._relay_states: dict[bytes, RelayState] = {}
         self._identity_store = IdentityStore(config.node.state_dir)
         self._identity = self._identity_store.load_or_create()
-        self._relay_profiles = RelayProfileStore()
+        self._relay_profiles = RelayProfileStore(config.tunnel.failure_threshold)
         self._maintenance_task: asyncio.Task | None = None
         self._routing = ContactManager(
             self_id=self._identity.node_id,
             k=config.dht.k,
             connect_timeout=config.transport.connect_timeout,
-            ping_timeout=config.transport.connect_timeout,
+            ping_timeout=config.transport.rpc_timeout,
             ping_fn=self.ping,
         )
+
 
         self._server = Server(
             host=config.node.host,
             port=config.node.port,
             handler=self._handle_connection,
+            protocol=config.protocol,
+            read_timeout=config.transport.read_timeout,
+            write_timeout=config.transport.write_timeout,
         )
 
         self._store = RecordStore(
@@ -120,7 +124,7 @@ class Node:
         )
         from overlay.app.file import FileReceiver
         self._file_receiver = FileReceiver(
-            Path(self._config.node.state_dir) / "received"
+            Path(config.node.state_dir) / "received", config.files
         )
 
     @property
@@ -178,17 +182,28 @@ class Node:
             self._maintenance_task = None
         await self._server.stop()
 
-    async def find_node(self, target: bytes, contact: Contact) -> list[Contact]:
+    async def _connect(self, contact: Contact) -> SecureConnection:
+        transport = self._config.transport
         secure = await SecureConnection.initiate(
-            contact.host,
-            contact.port,
-            self._identity,
-            connect_timeout=self._config.transport.connect_timeout,
+            contact.host, contact.port, self._identity,
+            protocol=self._config.protocol,
+            connect_timeout=transport.connect_timeout,
+            read_timeout=transport.read_timeout,
+            write_timeout=transport.write_timeout,
+            handshake_timeout=transport.handshake_timeout,
         )
+        if secure.session.peer_node_id != contact.node_id:
+            secure.close()
+            await secure.wait_closed()
+            raise SecureConnectionError("NodeID пира не совпадает с контактом")
+        return secure
+
+    async def find_node(self, target: bytes, contact: Contact) -> list[Contact]:
+        secure = await self._connect(contact)
         try:
             rpc = RpcClient(
                 secure,
-                default_timeout=self._config.transport.connect_timeout,
+                default_timeout=self._config.transport.rpc_timeout,
             )
             await rpc.start()
             try:
@@ -252,12 +267,7 @@ class Node:
         return result
     async def ping(self, contact: Contact) -> bool:
         try:
-            secure = await SecureConnection.initiate(
-                contact.host,
-                contact.port,
-                self._identity,
-                connect_timeout=self._config.transport.connect_timeout,
-            )
+            secure = await self._connect(contact)
         except (
             ConnectionTimeout,
             ConnectionClosed,
@@ -268,7 +278,7 @@ class Node:
         try:
             rpc = RpcClient(
                 secure,
-                default_timeout=self._config.transport.connect_timeout,
+                default_timeout=self._config.transport.rpc_timeout,
             )
             await rpc.start()
             try:
@@ -285,9 +295,13 @@ class Node:
             secure.close()
             await secure.wait_closed()
 
+
     async def _handle_connection(self, conn: Connection) -> None:
         try:
-            secure = await SecureConnection.accept(conn, self._identity)
+            secure = await SecureConnection.accept(
+                conn, self._identity,
+                handshake_timeout=self._config.transport.handshake_timeout,
+            )
         except Exception as e:
             log.warning(
                 "Handshake failed from %s:%d: %s",
@@ -295,11 +309,6 @@ class Node:
                 conn.peer_port,
                 e,
             )
-            conn.close()
-            try:
-                await conn.wait_closed()
-            except Exception:
-                pass
             raise
         try:
             while True:
@@ -316,8 +325,9 @@ class Node:
         finally:
             secure.close()
             await secure.wait_closed()
+
     async def _dispatch(
-        self, conn: TransportLike, frame: Frame
+        self, conn: SecureConnection, frame: Frame
     ) -> None:
         handler = {
             MessageType.PING: self._on_ping,
@@ -354,9 +364,11 @@ class Node:
         )
 
     async def _on_find_node(
-        self, conn: TransportLike, frame: Frame
+        self, conn: SecureConnection, frame: Frame
     ) -> None:
         target, sender = decode_find_node_request(frame.payload)
+        if sender.node_id != conn.session.peer_node_id:
+            raise WireError("NodeID отправителя не совпадает с NodeID сессии")
         if sender.node_id != self._identity.node_id:
             try:
                 await self._routing.add_contact(sender)
@@ -422,16 +434,11 @@ class Node:
     async def _store_rpc(
         self, contact: Contact, key: bytes, record: NodeRecord
     ) -> bool:
-        secure = await SecureConnection.initiate(
-            contact.host,
-            contact.port,
-            self._identity,
-            connect_timeout=self._config.transport.connect_timeout,
-        )
+        secure = await self._connect(contact)
         try:
             rpc = RpcClient(
                 secure,
-                default_timeout=self._config.transport.connect_timeout,
+                default_timeout=self._config.transport.rpc_timeout,
             )
             await rpc.start()
             try:
@@ -451,16 +458,11 @@ class Node:
     async def _find_value_rpc(
         self, contact: Contact, key: bytes
     ) -> tuple[NodeRecord | None, list[Contact]]:
-        secure = await SecureConnection.initiate(
-            contact.host,
-            contact.port,
-            self._identity,
-            connect_timeout=self._config.transport.connect_timeout,
-        )
+        secure = await self._connect(contact)
         try:
             rpc = RpcClient(
                 secure,
-                default_timeout=self._config.transport.connect_timeout,
+                default_timeout=self._config.transport.rpc_timeout,
             )
             await rpc.start()
             try:
@@ -585,6 +587,7 @@ class Node:
             while True:
                 now = asyncio.get_running_loop().time()
 
+                self._file_receiver.cleanup()
                 if now - last_cleanup >= cleanup_interval:
                     removed = self._store.cleanup()
                     if removed:
@@ -672,7 +675,7 @@ class Node:
         return [c for _, c in scored[:count]]
 
     def mark_relays_failed(self, node_ids: list[bytes]) -> None:
-        deadline = time.time() + 60.0
+        deadline = time.time() + self._config.tunnel.relay_cooldown
         for nid in node_ids:
             self._failed_relays[nid] = deadline
             log.warning(
@@ -701,12 +704,7 @@ class Node:
         ttl: int,
     ) -> bool:
         try:
-            secure = await SecureConnection.initiate(
-                target.host,
-                target.port,
-                self._identity,
-                connect_timeout=self._config.transport.connect_timeout,
-            )
+            secure = await self._connect(target)
         except (
             ConnectionTimeout,
             ConnectionClosed,
@@ -717,7 +715,7 @@ class Node:
         try:
             rpc = RpcClient(
                 secure,
-                default_timeout=self._config.transport.connect_timeout,
+                default_timeout=self._config.transport.rpc_timeout,
             )
             await rpc.start()
             try:
@@ -765,10 +763,17 @@ class Node:
     async def build_tunnel(
         self,
         destination: Contact,
-        relay_count: int = 3,
-        ttl: int = 300,
+        relay_count: int | None = None,
+        ttl: int | None = None,
         exclude: set[bytes] | None = None,
     ) -> TunnelRoute:
+        settings = self._config.tunnel
+        if relay_count is None:
+            relay_count = settings.relay_count
+        if ttl is None:
+            ttl = settings.ttl
+        if relay_count + 2 > settings.max_hops:
+            raise ValueError("Маршрут превышает max_hops")
         if relay_count < 1:
             raise ValueError("нужен хотя бы один ретранслятор")
         relays = self._select_relays(
@@ -840,12 +845,7 @@ class Node:
     ) -> None:
         for hop in hops:
             try:
-                secure = await SecureConnection.initiate(
-                    hop.host,
-                    hop.port,
-                    self._identity,
-                    connect_timeout=self._config.transport.connect_timeout,
-                )
+                secure = await self._connect(hop)
             except Exception:
                 continue
             try:
@@ -868,8 +868,10 @@ class Node:
         payload: bytes,
         *,
         encrypted: bool = False,
-        timeout: float = 30.0,
+        timeout: float | None = None,
     ) -> bytes:
+        if timeout is None:
+            timeout = self._config.tunnel.ack_timeout
         route = self._tunnel_routes.get(tunnel_id)
         if route is None:
             raise RuntimeError("Неизвестный tunnel_id")
@@ -879,12 +881,7 @@ class Node:
         message_id = secrets.token_bytes(16)
         first_relay = route.hops[1]
 
-        secure = await SecureConnection.initiate(
-            first_relay.host,
-            first_relay.port,
-            self._identity,
-            connect_timeout=self._config.transport.connect_timeout,
-        )
+        secure = await self._connect(first_relay)
         try:
             rpc = RpcClient(secure, default_timeout=timeout)
             await rpc.start()
@@ -930,6 +927,9 @@ class Node:
             await self._send_error(conn, frame, str(e))
             return
         tunnel_id = data["tunnel_id"]
+        if data["max_hops"] > self._config.tunnel.max_hops:
+            await self._send_error(conn, frame, "Маршрут превышает max_hops")
+            return
         if tunnel_id in self._relay_states:
             await conn.send(
                 Frame(
@@ -1016,12 +1016,7 @@ class Node:
         next_hop = relay.next_hop
         assert next_hop is not None
         try:
-            secure = await SecureConnection.initiate(
-                next_hop.host,
-                next_hop.port,
-                self._identity,
-                connect_timeout=self._config.transport.connect_timeout,
-            )
+            secure = await self._connect(next_hop)
         except Exception as e:
             await self._send_error(
                 conn, frame, f"relay to {next_hop.node_id_hex[:8]}: {e}"
@@ -1030,7 +1025,7 @@ class Node:
         try:
             rpc = RpcClient(
                 secure,
-                default_timeout=self._config.transport.connect_timeout,
+                default_timeout=self._config.transport.rpc_timeout,
             )
             await rpc.start()
             try:
@@ -1152,7 +1147,7 @@ class Node:
     async def open_secure_tunnel(
         self,
         destination: Contact,
-        relay_count: int = 3,
+        relay_count: int | None = None,
         exclude: set[bytes] | None = None,
     ) -> SecureTunnel:
         route = await self.build_tunnel(
@@ -1207,7 +1202,7 @@ class Node:
             route.tunnel_id,
             destination,
             initiator.session,
-            relay_count,
+            route.relay_count,
         )
     async def close_secure_tunnel(self, secure: SecureTunnel) -> None:
         secure.close()

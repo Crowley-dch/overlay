@@ -224,3 +224,59 @@ def test_secure_find_node_rejects_bad_request(tmp_path: Path):
             await b.stop()
 
     _run(scenario())
+
+
+def test_find_node_rejects_spoofed_sender_before_routing_update(tmp_path: Path):
+    from overlay.transport.frame import Frame, FrameFlags, MessageType
+    from overlay.transport.secure import SecureConnection
+
+    async def scenario():
+        a = Node(_config(tmp_path / "a"))
+        b = Node(_config(tmp_path / "b"))
+        await a.start()
+        await b.start()
+        try:
+            secure = await SecureConnection.initiate(b.host, b.port, a.identity)
+            try:
+                forged = Contact(_random_id(), a.host, a.port)
+                request_id = secrets.token_bytes(16)
+                await secure.send(Frame(
+                    MessageType.FIND_NODE_REQUEST, request_id,
+                    encode_find_node_request(b.node_id, forged),
+                ))
+                response = await asyncio.wait_for(secure.recv(), 1.0)
+                assert response.request_id == request_id
+                assert response.msg_type == MessageType.ERROR
+                assert response.flags & FrameFlags.IS_ERROR
+                assert len(b.routing.routing) == 0
+
+                await secure.send(Frame(
+                    MessageType.FIND_NODE_REQUEST, secrets.token_bytes(16),
+                    encode_find_node_request(b.node_id, a.self_contact()),
+                ))
+                response = await asyncio.wait_for(secure.recv(), 1.0)
+                assert response.msg_type == MessageType.FIND_NODE_RESPONSE
+                assert b.routing.routing.get(a.node_id) is not None
+                assert b.routing.routing.get(forged.node_id) is None
+            finally:
+                secure.close()
+                await secure.wait_closed()
+        finally:
+            await a.stop()
+            await b.stop()
+
+    _run(scenario())
+
+
+def test_ping_checks_expected_peer_id(tmp_path):
+    async def scenario():
+        a = Node(_config(tmp_path / "a"))
+        b = Node(_config(tmp_path / "b"))
+        await b.start()
+        try:
+            assert not await a.ping(Contact(_random_id(), b.host, b.port))
+            assert await a.ping(b.self_contact())
+        finally:
+            await b.stop()
+
+    _run(scenario())

@@ -67,10 +67,10 @@ class Frame:
                 f"({len(self.payload)} > {MAX_FRAME_PAYLOAD})"
             )
 
-    def encode(self) -> bytes:
+    def encode(self, *, version: int | None = None) -> bytes:
         header = struct.pack(
             HEADER_FORMAT,
-            self.version,
+            self.version if version is None else version,
             self.msg_type,
             self.flags,
             self.request_id,
@@ -116,8 +116,14 @@ class Frame:
         return HEADER_SIZE + len(self.payload)
 
 
+
+
 class FrameBuffer:
-    def __init__(self) -> None:
+    def __init__(
+        self, *, version: int | None = None, max_payload: int | None = None,
+    ) -> None:
+        self._version = PROTOCOL_VERSION if version is None else version
+        self._max_payload = MAX_FRAME_PAYLOAD if max_payload is None else max_payload
         self._buf = bytearray()
 
     def feed(self, data: bytes) -> list[Frame]:
@@ -134,15 +140,15 @@ class FrameBuffer:
                 HEADER_FORMAT, self._buf[:HEADER_SIZE]
             )
 
-            if version != PROTOCOL_VERSION:
+            if version != self._version:
                 self._buf.clear()
                 raise FrameError(f"Неподдерживаемая версия протокола: {version}")
 
-            if payload_length > MAX_FRAME_PAYLOAD:
+            if payload_length > self._max_payload:
                 self._buf.clear()
                 raise FrameError(
                     f"payload_length {payload_length} > MAX_FRAME_PAYLOAD "
-                    f"{MAX_FRAME_PAYLOAD}"
+                    f"{self._max_payload}"
                 )
 
             total = HEADER_SIZE + payload_length

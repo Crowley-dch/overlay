@@ -116,7 +116,7 @@ class SecureTunnel:
         self, path, *, remote_name: str | None = None
     ):
         from overlay.app.file import FileSender
-        return await FileSender(self).send_file(
+        return await FileSender(self, self._node._config.files).send_file(
             path, remote_name=remote_name
         )
 

@@ -163,3 +163,55 @@ def test_dht_regression_through_secure(tmp_path: Path):
                 await node.stop()
 
     _run(scenario())
+
+
+def test_silent_responder_times_out_and_receives_eof(tmp_path: Path):
+    from overlay.transport.connection import ConnectionClosed, ConnectionTimeout
+    from overlay.transport.server import Server
+
+    async def scenario():
+        eof = asyncio.Event()
+
+        async def silent_peer(conn):
+            hello = await conn.recv()
+            assert hello.msg_type == MessageType.HANDSHAKE_INIT
+            try:
+                await conn.recv()
+            except ConnectionClosed:
+                eof.set()
+
+        server = Server("127.0.0.1", 0, silent_peer)
+        await server.start()
+        try:
+            node = Node(_config(tmp_path))
+            with pytest.raises(ConnectionTimeout):
+                await asyncio.wait_for(
+                    SecureConnection.initiate(
+                        server.host, server.port, node.identity, handshake_timeout=0.1
+                    ),
+                    1.0,
+                )
+            await asyncio.wait_for(eof.wait(), 1.0)
+        finally:
+            await server.stop()
+
+    _run(scenario())
+
+
+def test_silent_initiator_is_disconnected(tmp_path: Path):
+    async def scenario():
+        cfg = _config(tmp_path)
+        cfg.transport.handshake_timeout = 0.1
+        node = Node(cfg)
+        await node.start()
+        try:
+            reader, writer = await asyncio.open_connection(node.host, node.port)
+            try:
+                assert await asyncio.wait_for(reader.read(1), 1.0) == b""
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        finally:
+            await node.stop()
+
+    _run(scenario())

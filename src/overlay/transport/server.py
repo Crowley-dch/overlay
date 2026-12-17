@@ -4,7 +4,10 @@ import asyncio
 import logging
 from typing import Awaitable, Callable
 
+from overlay.config import ProtocolConfig
 from overlay.transport.connection import (
+    DEFAULT_READ_TIMEOUT,
+    DEFAULT_WRITE_TIMEOUT,
     Connection,
     ConnectionClosed,
     ConnectionTimeout,
@@ -27,14 +30,20 @@ class Server:
         host: str,
         port: int,
         handler: ConnectionHandler,
+        *,
+        read_timeout: float = DEFAULT_READ_TIMEOUT,
+        write_timeout: float = DEFAULT_WRITE_TIMEOUT,
+        protocol: ProtocolConfig | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self._handler = handler
+        self._protocol = protocol
+        self._read_timeout = read_timeout
+        self._write_timeout = write_timeout
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task] = set()
         self._connections: set[Connection] = set()
-
     async def start(self) -> None:
         self._server = await asyncio.start_server(
             self._on_client, host=self.host, port=self.port
@@ -81,7 +90,11 @@ class Server:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
-        conn = Connection.from_accepted(reader, writer)
+        conn = Connection.from_accepted(
+            reader, writer, protocol=self._protocol,
+            read_timeout=self._read_timeout,
+            write_timeout=self._write_timeout,
+        )
         self._connections.add(conn)
         task = asyncio.current_task()
         if task is not None:

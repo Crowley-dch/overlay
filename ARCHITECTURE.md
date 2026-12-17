@@ -148,23 +148,19 @@ get_network_state()                                # расширение
 
 ## 9. Конфигурация
 
-Все параметры вынесены в configs/*.yaml:
+Параметры узла загружаются из [YAML](configs/default.yaml) через
+[`load_config`](src/overlay/config.py). Назначение секций и ограничения описаны
+в [README](README.md#конфигурация). В сетевых примерах меняется только
+`bootstrap.scheme`.
 
-    protocol.version, protocol.max_frame_payload;
-
-    transport.connect_timeout, transport.write_timeout;
-
-    node.host, node.port, node.state_dir;
-
-    dht.k, dht.alpha, dht.replication_factor;
-
-    bootstrap.scheme, bootstrap.n_nodes;
-
-    logging.level, logging.format.
-
-Минимальный набор конфигов: configs/star.yaml, configs/ring.yaml. Оба отличаются только полем bootstrap.scheme при неизменных остальных параметрах.
+Тайм-ауты и настройки внешнего кадра применяются отдельно для каждого узла
+к входящим и исходящим соединениям. Перед отправкой RPC узел сравнивает
+идентификатор из сессии с ожидаемым идентификатором контакта. При приёме
+`FIND_NODE` та же сессия подтверждает идентификатор отправителя до изменения
+k-bucket. Заявленный адрес прослушивания требует отдельной проверки доступности.
 
 ## 10. Воспроизводимость
+
 
 Процедура проверки:
 ```bash

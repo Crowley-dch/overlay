@@ -4,7 +4,10 @@ protocol:
 
 transport:
   connect_timeout: 5.0
+  read_timeout: 10.0
   write_timeout: 5.0
+  handshake_timeout: 5.0
+  rpc_timeout: 5.0
 
 node:
   host: "127.0.0.1"
@@ -12,9 +15,35 @@ node:
   state_dir: "data/node-0"
 
 dht:
+  node_id_bits: 256
   k: 4
   alpha: 3
   replication_factor: 3
+  relay_strategy: "rating"
+  refresh_interval: 60
+
+ttl:
+  record_ttl: 180
+  republish_interval: 80
+  max_record_size: 4096
+
+tunnel:
+  relay_count: 3
+  max_hops: 8
+  ttl: 300
+  pool_size: 3
+  ack_timeout: 30.0
+  failure_threshold: 2
+  relay_cooldown: 60.0
+
+files:
+  max_file_size: 5242880
+  chunk_size: 12288
+  transfer_timeout: 60.0
+
+bootstrap:
+  scheme: "star"
+  n_nodes: 5
 
 logging:
   level: "INFO"

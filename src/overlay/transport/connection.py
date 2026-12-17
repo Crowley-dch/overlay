@@ -3,11 +3,11 @@ from __future__ import annotations
 import asyncio
 import uuid
 
+from overlay.config import ProtocolConfig
 from overlay.transport.frame import (
     Frame,
     FrameBuffer,
     FrameError,
-    MessageType,
 )
 
 DEFAULT_CONNECT_TIMEOUT = 5.0
@@ -32,10 +32,13 @@ class Connection:
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         read_timeout: float = DEFAULT_READ_TIMEOUT,
         write_timeout: float = DEFAULT_WRITE_TIMEOUT,
+        protocol: ProtocolConfig | None = None,
     ) -> None:
         self._reader = reader
         self._writer = writer
-        self._buffer = FrameBuffer()
+        self._version = protocol.version if protocol else None
+        self._max_payload = protocol.max_frame_payload if protocol else None
+        self._buffer = FrameBuffer(version=self._version, max_payload=self._max_payload)
         self._pending: list[Frame] = []
         self._read_timeout = read_timeout
         self._write_timeout = write_timeout
@@ -79,14 +82,17 @@ class Connection:
         if self._closed:
             raise ConnectionClosed("Соединение закрыто")
         try:
-            self._writer.write(frame.encode())
+            if self._max_payload is not None and len(frame.payload) > self._max_payload:
+                raise FrameError("Кадр превышает настроенный max_frame_payload")
+            self._writer.write(frame.encode(version=self._version))
             await asyncio.wait_for(
                 self._writer.drain(), timeout=self._write_timeout
             )
         except asyncio.TimeoutError as e:
+            self.close()
             raise ConnectionTimeout("Тайм-аут записи") from e
         except (ConnectionError, OSError) as e:
-            self._closed = True
+            self.close()
             raise ConnectionClosed(str(e)) from e
 
     async def recv(self) -> Frame:
@@ -96,33 +102,36 @@ class Connection:
         if self._pending:
             return self._pending.pop(0)
 
-        while True:
-            try:
-                data = await self._reader.read(4096)
-            except (ConnectionError, OSError) as e:
-                self._closed = True
-                raise ConnectionClosed(str(e)) from e
+        try:
+            # Один срок на весь кадр, включая все частичные чтения.
+            async with asyncio.timeout(self._read_timeout):
+                while True:
+                    data = await self._reader.read(4096)
+                    if not data:
+                        if self._buffer.buffered_bytes():
+                            raise ConnectionClosed("Разрыв внутри кадра")
+                        raise ConnectionClosed("Пир закрыл соединение")
+                    frames = self._buffer.feed(data)
+                    if frames:
+                        self._pending.extend(frames[1:])
+                        return frames[0]
+        except TimeoutError as e:
+            self.close()
+            raise ConnectionTimeout("Тайм-аут чтения кадра") from e
+        except ConnectionClosed:
+            self.close()
+            raise
+        except FrameError as e:
+            self.close()
+            raise ConnectionClosed(f"Ошибка кадрирования: {e}") from e
+        except OSError as e:
+            self.close()
+            raise ConnectionClosed(str(e)) from e
 
-            if not data:
-                self._closed = True
-                raise ConnectionClosed("Пир закрыл соединение")
-
-            try:
-                frames = self._buffer.feed(data)
-            except FrameError as e:
-                self._closed = True
-                raise ConnectionClosed(f"Ошибка кадрирования: {e}") from e
-
-            if frames:
-                self._pending.extend(frames[1:])
-                return frames[0]
     def close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            try:
-                self._writer.close()
-            except Exception:
-                pass
+        self._closed = True
+        if not self._writer.is_closing():
+            self._writer.close()
 
     async def wait_closed(self) -> None:
         try:

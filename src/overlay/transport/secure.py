@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
+
 
 from overlay.crypto.handshake import (
     InitiatorHandshake,
@@ -14,7 +16,7 @@ from overlay.transport.connection import (
     ConnectionClosed,
     ConnectionTimeout,
 )
-from overlay.transport.frame import Frame, FrameError, MessageType
+from overlay.transport.frame import Frame, MessageType
 
 log = logging.getLogger(__name__)
 
@@ -60,27 +62,37 @@ class SecureConnection:
         host: str,
         port: int,
         identity: Identity,
+        *,
+        handshake_timeout: float = 5.0,
         **connect_kwargs,
     ) -> "SecureConnection":
         conn = await Connection.connect(host, port, **connect_kwargs)
-        secure = cls(conn, identity)
-        try:
-            await secure._handshake_as_initiator()
-        except Exception:
-            conn.close()
-            await conn.wait_closed()
-            raise
-        return secure
+        return await cls(conn, identity)._establish(handshake_timeout, initiator=True)
 
     @classmethod
     async def accept(
         cls,
         conn: Connection,
         identity: Identity,
+        *,
+        handshake_timeout: float = 5.0,
     ) -> "SecureConnection":
-        secure = cls(conn, identity)
-        await secure._handshake_as_responder()
-        return secure
+        return await cls(conn, identity)._establish(handshake_timeout, initiator=False)
+
+    async def _establish(self, timeout: float, *, initiator: bool) -> "SecureConnection":
+        try:
+            async with asyncio.timeout(timeout):
+                if initiator:
+                    await self._handshake_as_initiator()
+                else:
+                    await self._handshake_as_responder()
+        except BaseException as exc:
+            self.close()
+            await self.wait_closed()
+            if isinstance(exc, TimeoutError):
+                raise ConnectionTimeout("Тайм-аут рукопожатия") from exc
+            raise
+        return self
 
     async def _handshake_as_initiator(self) -> None:
         hs = InitiatorHandshake(self._identity)
@@ -192,9 +204,8 @@ class SecureConnection:
         return Frame.decode(plaintext)
 
     def close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self._conn.close()
+        self._closed = True
+        self._conn.close()
 
     async def wait_closed(self) -> None:
         try:

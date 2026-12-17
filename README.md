@@ -86,40 +86,39 @@ pytest tests/test_secure.py -v
 ```bash
 pytest tests/test_tunnel.py -v
 ```
-## Конфигурация 
-Все параметры вынесены в YAML и не требуют правки кода:
-```yaml
-# configs/star.yaml
-protocol:
-  version: 1
-  max_frame_payload: 65536
+## Конфигурация
 
-transport:
-  connect_timeout: 5.0
-  write_timeout: 5.0
+Полный пример настроек узла приведён в [configs/default.yaml](configs/default.yaml).
+Для сетевых прогонов используются [star](configs/star.yaml), [ring](configs/ring.yaml),
+[tree](configs/tree.yaml) и [multi-seed](configs/multi_seed.yaml). Изменить схему
+можно через `bootstrap.scheme`. Пропущенные параметры получают значения из
+[config.py](src/overlay/config.py).
 
-node:
-  host: "127.0.0.1"
-  port: 0
-  state_dir: "data/network"
+Все интервалы и тайм-ауты заданы в секундах, размеры данных в байтах.
 
-dht:
-  k: 4
-  alpha: 3
-  replication_factor: 3
+| Раздел | Что настраивается |
+|---|---|
+| `protocol` | Версия внешнего TCP-кадра и предел его payload до 65 536 байт |
+| `transport` | Подключение, чтение целого кадра, запись, весь handshake и ожидание RPC |
+| `node` | Адрес, порт и каталог состояния |
+| `dht` | Размер k-bucket, параллелизм, репликация, выбор ретрансляторов. Для SHA-256 допустим только `node_id_bits: 256` |
+| `ttl` | Срок жизни записи, интервал переопубликования до половины TTL и лимит размера записи |
+| `tunnel` | Число ретрансляторов, лимит узлов маршрута с обоими концами, TTL, ожидание ACK, порог последовательных отказов для рейтинга и срок исключения ретранслятора |
+| `files` | Размер файла, размер блока и время очистки незавершённой передачи при отсутствии активности |
 
-ttl:
-  record_ttl: 180
-  republish_interval: 80
-  max_record_size: 4096
+Для передачи файлов у отправителя и получателя задайте одинаковый `chunk_size`.
+При стандартном лимите кадра используется блок до 12 КиБ с учётом двух слоёв
+hex-кодирования. Если уменьшаете лимит кадра, уменьшите и размер блока.
 
-bootstrap:
-  scheme: "star"
-  n_nodes: 5
+Параметры `dht.refresh_interval` и `tunnel.pool_size` загружаются и проверяются.
+Периодическое обновление DHT и автоматическое управление пулом туннелей
+запланированы на следующий этап.
 
-logging:
-  level: "INFO"
-  format: "%(asctime)s %(levelname)s %(name)s: %(message)s"
+Проверка замечаний по конфигурации, импорту, транспорту и идентичности пира
+
+```bash
+python -c "from overlay.node import Node; from overlay.dht.lookup import IterativeLookup, LookupStats"
+python -m pytest -q tests/test_config.py tests/test_connection.py tests/test_secure.py tests/test_node.py tests/test_lookup.py
 ```
 
 ## Структура 
@@ -176,5 +175,5 @@ overlay/
 │   ├── bootstrap.py         star / ring / tree / multi-seed
 │   └── metrics/
 │       └── writer.py
-└── tests/                   221 тест
+└── tests/                   тесты проекта
 ```
