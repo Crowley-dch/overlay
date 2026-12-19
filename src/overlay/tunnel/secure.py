@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import secrets
 from typing import TYPE_CHECKING
 
@@ -27,21 +28,27 @@ class SecureTunnel:
         self._node = node
         self._tunnel_id = tunnel_id
         self.destination = destination
-        self._session = session
+        self._session: SecureSession | None = session
         self._relay_count = relay_count
         self._closed = False
+        self._send_lock = asyncio.Lock()
 
     @property
     def tunnel_id(self) -> bytes:
         return self._tunnel_id
 
+    def _require_session(self) -> SecureSession:
+        if self._session is None:
+            raise SecureTunnelError("E2E сессия закрыта")
+        return self._session
+
     @property
     def session_id(self) -> bytes:
-        return self._session.session_id
+        return self._require_session().session_id
 
     @property
     def peer_node_id(self) -> bytes:
-        return self._session.peer_node_id
+        return self._require_session().peer_node_id
 
     def _wrap(self, message_id: bytes, payload: bytes) -> bytes:
         inner = Frame(
@@ -49,10 +56,11 @@ class SecureTunnel:
             request_id=message_id,
             payload=payload,
         ).encode()
-        sid = self._session.session_id
-        pre = self._session.send_aead.send_counter
+        session = self._require_session()
+        sid = session.session_id
+        pre = session.send_aead.send_counter
         aad = sid + pre.to_bytes(8, "big")
-        counter, ct = self._session.send_aead.encrypt(inner, aad=aad)
+        counter, ct = session.send_aead.encrypt(inner, aad=aad)
         return sid + counter.to_bytes(8, "big") + ct
 
     def _unwrap_ack(self, ack_data: bytes, message_id: bytes) -> bytes:
@@ -61,10 +69,11 @@ class SecureTunnel:
         ack_sid = ack_data[:16]
         ack_counter = int.from_bytes(ack_data[16:24], "big")
         ack_ct = ack_data[24:]
-        if ack_sid != self._session.session_id:
+        session = self._require_session()
+        if ack_sid != session.session_id:
             raise SecureTunnelError("session_id не совпадает в ACK")
         ack_aad = ack_sid + ack_counter.to_bytes(8, "big")
-        inner_bytes = self._session.recv_aead.decrypt(
+        inner_bytes = session.recv_aead.decrypt(
             ack_counter, ack_ct, aad=ack_aad
         )
         inner_frame = Frame.decode(inner_bytes)
@@ -84,6 +93,7 @@ class SecureTunnel:
         return self._unwrap_ack(ack_data, message_id)
 
     async def _recover(self) -> None:
+        self._node.mark_tunnel_degraded(self._tunnel_id)
         failed = await self._node.detect_failed_relays(self._tunnel_id)
         self._node.mark_relays_failed(failed)
         for nid in failed:
@@ -92,6 +102,7 @@ class SecureTunnel:
             await self._node.close_tunnel(self._tunnel_id)
         except Exception:
             pass
+        self._session = None
         new_tunnel = await self._node.open_secure_tunnel(
             self.destination,
             relay_count=self._relay_count,
@@ -99,19 +110,30 @@ class SecureTunnel:
         )
         self._tunnel_id = new_tunnel._tunnel_id
         self._session = new_tunnel._session
-        new_tunnel._closed = True
+        new_tunnel.close()
 
     async def send_message(self, payload: bytes) -> bytes:
-        if self._closed:
-            raise SecureTunnelError("SecureTunnel закрыт")
-        message_id = secrets.token_bytes(16)
-        try:
-            return await self._attempt(message_id, payload)
-        except Exception:
+        async with self._send_lock:
             if self._closed:
-                raise
-            await self._recover()
-            return await self._attempt(message_id, payload)
+                raise SecureTunnelError("SecureTunnel закрыт")
+            message_id = secrets.token_bytes(16)
+            status = "failed"
+            try:
+                try:
+                    result = await self._attempt(message_id, payload)
+                except Exception:
+                    if self._closed:
+                        raise
+                    await self._recover()
+                    result = await self._attempt(message_id, payload)
+                status = "delivered"
+                return result
+            finally:
+                self._node.record_message_event(
+                    "sent", message_id, self.destination.node_id,
+                    self._tunnel_id, status, len(payload),
+                )
+
     async def send_file(
         self, path, *, remote_name: str | None = None
     ):
@@ -122,3 +144,4 @@ class SecureTunnel:
 
     def close(self) -> None:
         self._closed = True
+        self._session = None

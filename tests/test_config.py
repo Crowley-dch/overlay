@@ -42,6 +42,7 @@ def test_overrides_and_legacy_defaults(tmp_path):
     "transport: {read_timeout: .nan}",
     "ttl: {record_ttl: 120, republish_interval: 61}",
     "tunnel: {relay_count: 3, max_hops: 4}",
+    "tunnel: {relay_count: 1}",
     "files: {chunk_size: 65536}",
     "protocol: {max_frame_payload: 65537}",
 ])

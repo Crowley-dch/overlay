@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import ipaddress
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -33,6 +35,36 @@ def record_key_for_alias(alias: str) -> bytes:
     return hashlib.sha256(b"alias:" + normalized.encode("utf-8")).digest()
 
 
+def validate_address(address: str) -> None:
+    if not isinstance(address, str):
+        raise RecordError("Адрес должен быть строкой")
+
+    host, sep, port = address.rpartition(":")
+    if not sep or not host or len(port) > 5 or not port.isascii() or not port.isdigit():
+        raise RecordError("Ожидается адрес host:port")
+    if not 1 <= int(port) <= 65535:
+        raise RecordError("Порт вне диапазона 1–65535")
+
+    if host.startswith("[") and host.endswith("]"):
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError as exc:
+            raise RecordError("Некорректный IPv6-адрес") from exc
+        return
+
+    try:
+        ipaddress.IPv4Address(host)
+        return
+    except ValueError:
+        pass
+
+    if len(host) > 253 or not all(
+        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+        for label in host.rstrip(".").split(".")
+    ) or all(ch in "0123456789." for ch in host):
+        raise RecordError("Некорректное имя хоста")
+
+
 @dataclass(slots=True)
 class NodeRecord:
     node_id: bytes
@@ -61,6 +93,11 @@ class NodeRecord:
             if not normalized:
                 raise RecordError("alias пуст после нормализации")
             self.alias = normalized
+    def dht_key(self) -> bytes:
+        if self.alias is not None:
+            return record_key_for_alias(self.alias)
+        return record_key_for_node(self.node_id)
+
     def _canonical_dict(self, include_signature: bool) -> dict:
         data: dict = {
             "node_id": self.node_id.hex(),
@@ -189,8 +226,7 @@ class NodeRecord:
         if self.is_not_yet_valid(now):
             raise RecordError("Запись ещё не вступила в силу")
         for addr in self.addresses:
-            if not isinstance(addr, str) or not addr:
-                raise RecordError("Некорректный адрес в addresses")
+            validate_address(addr)
 
 
 def build_record(

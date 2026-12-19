@@ -2,7 +2,7 @@ import time
 
 import pytest
 
-from overlay.dht.record import RecordError, build_record
+from overlay.dht.record import RecordError, build_record, record_key_for_node, record_key_for_alias
 from overlay.dht.store import RecordConflict, RecordStore
 from overlay.identity import Identity
 
@@ -13,6 +13,7 @@ def make_record(
     seq: int = 1,
     ttl: int = 180,
     addresses: list[str] | None = None,
+    alias: str | None = None,
 ):
     return build_record(
         node_id=identity.node_id,
@@ -21,13 +22,14 @@ def make_record(
         sequence_number=seq,
         ttl=ttl,
         private_key=identity.private_key,
+        alias=alias,
     )
 
 
 def test_store_put_and_get():
     store = RecordStore()
     identity = Identity.generate()
-    key = identity.node_id
+    key = record_key_for_node(identity.node_id)
     record = make_record(identity)
     store.put(key, record)
     got = store.get(key)
@@ -47,7 +49,7 @@ def test_store_put_rejects_invalid_signature():
     record = make_record(identity)
     record.addresses = ["10.0.0.1:9000"]
     with pytest.raises(RecordError):
-        store.put(identity.node_id, record)
+        store.put(record_key_for_node(identity.node_id), record)
 
 
 def test_store_put_rejects_expired():
@@ -64,13 +66,13 @@ def test_store_put_rejects_expired():
         issued_at=past,
     )
     with pytest.raises(RecordError):
-        store.put(identity.node_id, record)
+        store.put(record_key_for_node(identity.node_id), record)
 
 
 def test_store_put_rejects_rollback():
     store = RecordStore()
     identity = Identity.generate()
-    key = identity.node_id
+    key = record_key_for_node(identity.node_id)
     store.put(key, make_record(identity, seq=5))
     with pytest.raises(RecordConflict):
         store.put(key, make_record(identity, seq=3))
@@ -79,7 +81,7 @@ def test_store_put_rejects_rollback():
 def test_store_accepts_higher_sequence():
     store = RecordStore()
     identity = Identity.generate()
-    key = identity.node_id
+    key = record_key_for_node(identity.node_id)
     store.put(key, make_record(identity, seq=3))
     store.put(key, make_record(identity, seq=5))
     got = store.get(key)
@@ -90,7 +92,7 @@ def test_store_accepts_higher_sequence():
 def test_store_rejects_same_sequence_different_signature():
     store = RecordStore()
     identity = Identity.generate()
-    key = identity.node_id
+    key = record_key_for_node(identity.node_id)
     store.put(key, make_record(identity, seq=3, addresses=["127.0.0.1:9000"]))
     with pytest.raises(RecordConflict):
         store.put(
@@ -102,7 +104,7 @@ def test_store_rejects_same_sequence_different_signature():
 def test_store_idempotent_for_identical_record():
     store = RecordStore()
     identity = Identity.generate()
-    key = identity.node_id
+    key = record_key_for_node(identity.node_id)
     record = make_record(identity, seq=3)
     store.put(key, record)
     store.put(key, record)
@@ -113,10 +115,10 @@ def test_store_rejects_foreign_node_id_on_same_key():
     store = RecordStore()
     a = Identity.generate()
     b = Identity.generate()
-    key = a.node_id
-    store.put(key, make_record(a))
+    key = record_key_for_alias("shared")
+    store.put(key, make_record(a, alias="shared"))
     with pytest.raises(RecordConflict):
-        store.put(key, make_record(b))
+        store.put(key, make_record(b, alias="shared"))
 
 
 def test_store_get_removes_expired():
@@ -132,8 +134,8 @@ def test_store_get_removes_expired():
         private_key=identity.private_key,
         issued_at=past,
     )
-    store._records[identity.node_id] = record
-    assert store.get(identity.node_id) is None
+    store._records[record_key_for_node(identity.node_id)] = record
+    assert store.get(record_key_for_node(identity.node_id)) is None
     assert len(store) == 0
 
 
@@ -150,7 +152,7 @@ def test_store_cleanup_removes_expired():
         private_key=identity.private_key,
         issued_at=past,
     )
-    store._records[identity.node_id] = record
+    store._records[record_key_for_node(identity.node_id)] = record
     removed = store.cleanup()
     assert removed == 1
     assert len(store) == 0
@@ -159,9 +161,9 @@ def test_store_cleanup_removes_expired():
 def test_store_snapshot():
     store = RecordStore()
     identity = Identity.generate()
-    store.put(identity.node_id, make_record(identity))
+    store.put(record_key_for_node(identity.node_id), make_record(identity))
     snapshot = store.snapshot()
-    key_hex = identity.node_id.hex()
+    key_hex = record_key_for_node(identity.node_id).hex()
     assert key_hex in snapshot
     assert snapshot[key_hex]["sequence_number"] == 1
     assert snapshot[key_hex]["expires_in"] > 0
@@ -170,7 +172,14 @@ def test_store_snapshot():
 def test_store_remove():
     store = RecordStore()
     identity = Identity.generate()
-    key = identity.node_id
+    key = record_key_for_node(identity.node_id)
     store.put(key, make_record(identity))
     assert store.remove(key) is True
     assert store.remove(key) is False
+
+def test_store_rejects_signed_record_under_wrong_key():
+    store = RecordStore()
+    identity = Identity.generate()
+    record = make_record(identity)
+    with pytest.raises(RecordError):
+        store.put(identity.node_id, record)

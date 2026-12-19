@@ -182,3 +182,44 @@ def test_store_rejects_rollback_on_remote(tmp_path: Path):
             await _stop_network(nodes)
 
     _run(scenario())
+
+def test_exactly_three_nearest_replicas(tmp_path):
+    from overlay.dht.xor import xor_distance_int
+
+    async def scenario():
+        nodes = await _start_network(tmp_path, 5)
+        try:
+            # Give this small test full connectivity so the expected closest
+            # three are unambiguous. Production discovery remains DHT-only.
+            for node in nodes:
+                for peer in nodes:
+                    if node is not peer:
+                        await node.routing.add_contact(peer.self_contact())
+            owner = nodes[0]
+            key = record_key_for_node(owner.node_id)
+            expected = sorted(nodes, key=lambda n: xor_distance_int(n.node_id, key))[:3]
+            assert await owner.put_record(_self_record(owner)) == 3
+            holders = [node for node in nodes if node.store.get(key) is not None]
+            assert set(holders) == set(expected)
+            reader = next(node for node in nodes if node not in holders)
+            assert await reader.get_record(key) is not None
+            assert reader.store.get(key) is None
+        finally:
+            await _stop_network(nodes)
+    _run(scenario())
+
+
+def test_read_prefers_latest_remote_version(tmp_path):
+    async def scenario():
+        nodes = await _start_network(tmp_path, 3)
+        a, b, c = nodes
+        try:
+            key = record_key_for_node(a.node_id)
+            assert await a._store_rpc(b.self_contact(), key, _self_record(a, seq=1))
+            assert await a._store_rpc(c.self_contact(), key, _self_record(a, seq=2))
+            got = await b.get_record(key)
+            assert got is not None
+            assert got.sequence_number == 2
+        finally:
+            await _stop_network(nodes)
+    _run(scenario())

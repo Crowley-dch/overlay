@@ -183,12 +183,12 @@ def test_send_via_tunnel_through_three_relays(tmp_path: Path):
         nodes = await _start_network(tmp_path, 6)
         a, target = nodes[0], nodes[-1]
         try:
-            route = await a.build_tunnel(target.self_contact(), relay_count=3)
+            secure = await a.open_secure_tunnel(target.self_contact(), relay_count=3)
+            route = a._tunnel_routes[secure.tunnel_id]
             assert route.state == TunnelState.ACTIVE
-            response = await a.send_via_tunnel(
-                route.tunnel_id, b"end-to-end message"
-            )
-            assert response.startswith(b"delivered:")
+            response = await secure.send_message(b"end-to-end message")
+            assert response == b"delivered:end-to-end message"
+            await a.close_secure_tunnel(secure)
         finally:
             await _stop_network(nodes)
 

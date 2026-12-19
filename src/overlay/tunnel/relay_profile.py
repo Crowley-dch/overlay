@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import ipaddress
 from dataclasses import dataclass
 
 EMA_ALPHA = 0.3
@@ -63,6 +64,7 @@ class RelayProfile:
             "ema_latency": self.ema_latency,
             "samples": self.samples,
             "subnet": self.subnet,
+            "last_seen": self.last_seen,
             "score": self.score(),
         }
 
@@ -79,6 +81,18 @@ class RelayProfileStore:
             self._profiles[node_id] = p
         return p
 
+
+    def observe_host(self, node_id: bytes, host: str) -> None:
+        """Store the prefix of a literal IP; DNS names have unknown subnet."""
+        profile = self.get(node_id)
+        try:
+            ip = ipaddress.ip_address(host.strip("[]"))
+            prefix = 24 if ip.version == 4 else 64
+            profile.subnet = str(ipaddress.ip_network(
+                f"{ip}/{prefix}", strict=False
+            ))
+        except ValueError:
+            profile.subnet = "unknown"
 
     def record_success(self, node_id: bytes, latency: float) -> None:
         self.get(node_id).record_success(latency)

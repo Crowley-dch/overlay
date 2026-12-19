@@ -164,3 +164,13 @@ def test_record_from_json_rejects_garbage():
         NodeRecord.from_json_bytes(b"[]")
     with pytest.raises(RecordError):
         NodeRecord.from_json_bytes(b'{"node_id": "00"}')
+
+@pytest.mark.parametrize("address", [
+    "localhost", "localhost:0", "127.0.0.1:65536",
+    "bad host:9000", "999.1.1.1:9000", "localhost:not-a-port",
+])
+def test_record_validate_rejects_bad_address(address):
+    identity = Identity.generate()
+    record = make_record(identity, addresses=[address])
+    with pytest.raises(RecordError):
+        record.validate()

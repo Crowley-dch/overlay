@@ -35,10 +35,9 @@ class RecordStore:
         record: NodeRecord,
         now: float | None = None,
     ) -> None:
-        try:
-            record.validate(max_size=self._max_size, now=now)
-        except RecordError:
-            raise
+        record.validate(max_size=self._max_size, now=now)
+        if key != record.dht_key():
+            raise RecordError("DHT-ключ не соответствует подписанной записи")
 
         existing = self._records.get(key)
         if existing is not None and not existing.is_expired(now):

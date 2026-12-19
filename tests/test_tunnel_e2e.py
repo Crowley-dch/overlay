@@ -225,3 +225,125 @@ def test_recovery_after_relay_failure(tmp_path: Path):
                     pass
 
     _run(scenario())
+
+def test_rejects_mismatched_destination(tmp_path):
+    async def scenario():
+        nodes = await _start_network(tmp_path, 6)
+        a, expected, actual = nodes[0], nodes[-2], nodes[-1]
+        original_build = a.build_tunnel
+
+        async def test_build(destination, relay_count=None, exclude=None):
+            # In this controlled test, substitute a legitimate test endpoint.
+            return await original_build(
+                actual.self_contact(), relay_count=relay_count, exclude=exclude
+            )
+
+        try:
+            a.build_tunnel = test_build
+            with pytest.raises(RuntimeError, match="NodeID E2E получателя"):
+                await a.open_secure_tunnel(expected.self_contact(), relay_count=2)
+            assert not a._tunnel_routes
+        finally:
+            await _stop_network(nodes)
+    _run(scenario())
+
+
+def test_retry_after_lost_ack_delivers_only_once(tmp_path):
+    async def scenario():
+        nodes = await _start_network(tmp_path, 6)
+        a, target = nodes[0], nodes[-1]
+        try:
+            tunnel = await a.open_secure_tunnel(target.self_contact(), relay_count=3)
+            initial_tunnel = tunnel.tunnel_id
+
+            received = []
+            original_handler = target._on_app_message
+
+            async def record(frame):
+                received.append(frame.request_id)
+                return await original_handler(frame)
+
+            target._on_app_message = record
+            original_send = a.send_via_tunnel
+            lost = False
+
+            async def lose_first_ack(tid, payload, **kwargs):
+                nonlocal lost
+                ack = await original_send(tid, payload, **kwargs)
+                if kwargs.get("encrypted") and not lost:
+                    lost = True
+                    raise TimeoutError("simulated lost ACK")
+                return ack
+
+            a.send_via_tunnel = lose_first_ack
+            assert await tunnel.send_message(b"once") == b"delivered:once"
+            assert tunnel.tunnel_id != initial_tunnel
+            assert len(received) == 1
+
+            import json
+            received_history = [
+                json.loads(line)
+                for line in (Path(target._config.node.state_dir) / "messages.jsonl").read_text().splitlines()
+            ]
+            assert [r["status"] for r in received_history] == ["delivered", "duplicate"]
+            assert received_history[0]["message_id"] == received_history[1]["message_id"]
+            assert "once" not in json.dumps(received_history)
+        finally:
+            await _stop_network(nodes)
+    _run(scenario())
+
+
+def test_prior_e2e_session_frame_is_rejected(tmp_path):
+    async def scenario():
+        nodes = await _start_network(tmp_path, 6)
+        a, target = nodes[0], nodes[-1]
+        try:
+            first = await a.open_secure_tunnel(target.self_contact(), relay_count=2)
+            captured = first._wrap(secrets.token_bytes(16), b"test-frame")
+            await a.close_secure_tunnel(first)
+            second = await a.open_secure_tunnel(target.self_contact(), relay_count=2)
+            with pytest.raises(RemoteRpcError):
+                await a.send_via_tunnel(second.tunnel_id, captured, encrypted=True)
+        finally:
+            await _stop_network(nodes)
+    _run(scenario())
+
+
+def test_expired_tunnel_is_refused_and_cleaned(tmp_path):
+    import time
+
+    async def scenario():
+        nodes = await _start_network(tmp_path, 6)
+        a, target = nodes[0], nodes[-1]
+        try:
+            tunnel = await a.open_secure_tunnel(target.self_contact(), relay_count=2)
+            tid = tunnel.tunnel_id
+            route = a._tunnel_routes[tid]
+            route.expires_at = time.time() - 1
+            with pytest.raises(RuntimeError, match="TTL"):
+                await a.send_via_tunnel(tid, b"", encrypted=True)
+            assert route.state == TunnelState.DEGRADED
+            a.cleanup_tunnels()
+            assert route.state == TunnelState.DEAD
+            assert tid not in a._tunnel_routes
+
+            target._relay_states[tid].expires_at = time.time() - 1
+            target.cleanup_tunnels()
+            assert tid not in target._relay_states
+            assert tid not in target._e2e_sessions
+        finally:
+            await _stop_network(nodes)
+    _run(scenario())
+
+
+def test_plaintext_application_message_refused(tmp_path):
+    async def scenario():
+        nodes = await _start_network(tmp_path, 5)
+        a, target = nodes[0], nodes[-1]
+        try:
+            route = await a.build_tunnel(target.self_contact(), relay_count=2)
+            with pytest.raises(RuntimeError, match="Незащищённые"):
+                await a.send_via_tunnel(route.tunnel_id, b"plaintext")
+        finally:
+            await _stop_network(nodes)
+    _run(scenario())

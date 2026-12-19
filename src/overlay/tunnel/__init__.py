@@ -1,3 +1,4 @@
+from overlay.tunnel.pool import SecureTunnelPool
 from overlay.tunnel.route import RelayState, TunnelRoute
 from overlay.tunnel.secure import SecureTunnel, SecureTunnelError
 from overlay.tunnel.state import TunnelState
@@ -29,6 +30,7 @@ __all__ = [
     "decode_tunnel_close",
     "decode_tunnel_data",
     "SecureTunnel",
+    "SecureTunnelPool",
     "SecureTunnelError",
     "encode_tunnel_ack",
     "encode_tunnel_build",

@@ -8,7 +8,8 @@
 
 - Python 3.11+
 - Linux
-- Docker и Docker Compose (для развёртывания сети из `N` узлов, этап 6+)
+- Отдельные процессы/асинхронный лабораторный стенд; Docker не обязателен.
+- iproute2, util-linux, nftables и tcpdump для дополнительных Linux-сценариев.
 
 ## Установка
 
@@ -17,6 +18,22 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 ```
+## Основная приёмочная последовательность
+
+Из корня проекта после установки:
+
+```bash
+python -m pytest -q
+python scripts/run_scale.py configs/star.yaml -n 20 --seed 42
+```
+
+Сценарий запускает сеть, проверяет два контрольных раунда сходимости,
+невырожденность DHT, lookup, STORE/FIND_VALUE при отказе хранителя,
+отказ кандидата lookup и ретранслятора, доставку и работу без seed.
+Сохраняет новую папку data/runs/scale-*. Для полной процедуры защиты
+см. [DEFENSE.md](DEFENSE.md), [TRACEABILITY.md](TRACEABILITY.md),
+[EXPERIMENTS.md](EXPERIMENTS.md), [RESULTS.md](RESULTS.md).
+
 ## Запуск тестов 
 ```bash
 pytest -v
@@ -110,9 +127,24 @@ pytest tests/test_tunnel.py -v
 При стандартном лимите кадра используется блок до 12 КиБ с учётом двух слоёв
 hex-кодирования. Если уменьшаете лимит кадра, уменьшите и размер блока.
 
-Параметры `dht.refresh_interval` и `tunnel.pool_size` загружаются и проверяются.
-Периодическое обновление DHT и автоматическое управление пулом туннелей
-запланированы на следующий этап.
+Параметр `dht.refresh_interval` управляет периодическим обновлением DHT.
+Параметр `tunnel.pool_size` задаёт число заранее подготовленных
+защищённых туннелей на одного получателя.
+
+Проверка пула и переключения на резерв:
+
+```bash
+pytest tests/test_tunnel_pool.py -v
+python scripts/run_pool.py configs/star.yaml -n 20 --trials 5 --seed 42
+```
+
+Сценарий сохраняет независимо от обычного `run_scale.py` исходные события
+`pool_failures.jsonl`, снимки маршрутов и отдельные измерения обнаружения,
+переключения и пополнения в `data/runs/pool-*/`.
+
+Рабочие прикладные сообщения отправляются только через `open_secure_tunnel()`
+и `SecureTunnel.send_message()`. История исходов передачи (без содержимого
+и ключей) сохраняется в `<node.state_dir>/messages.jsonl`.
 
 Проверка замечаний по конфигурации, импорту, транспорту и идентичности пира
 
@@ -120,6 +152,65 @@ hex-кодирования. Если уменьшаете лимит кадра,
 python -c "from overlay.node import Node; from overlay.dht.lookup import IterativeLookup, LookupStats"
 python -m pytest -q tests/test_config.py tests/test_connection.py tests/test_secure.py tests/test_node.py tests/test_lookup.py
 ```
+
+## Консоль и выбор ретрансляторов
+
+```bash
+python -m overlay.cli --config configs/star.yaml --port 9101 --state-dir data/node-1 --log-level WARNING
+python scripts/compare_relay_strategies.py configs/star.yaml -n 20 --trials 40 --seed 42
+```
+
+Консоль позволяет присоединиться к сети, публиковать подписанные записи,
+разрешать получателя по NodeID или псевдониму, отправлять тексты и файлы
+через пул туннелей и просматривать диагностические данные. Порядок запуска
+нескольких независимых узлов описан в USERGUIDE.md. Эксперимент сравнивает
+случайный выбор и рейтинг на одинаковых парах целей и сценариях остановки
+узла, сохраняя события по каждой попытке.
+
+## Эксперимент с сетевой деградацией
+
+```bash
+python scripts/run_netem.py configs/star.yaml -n 20 --seed 42
+```
+
+Linux-стенд на отдельном network namespace сравнивает baseline, задержку
+и потери пакетов, измеряет lookup, защищённую доставку и файловый goodput.
+Подготовка системы, безопасный режим проверки без netem и формат
+результатов описаны в USERGUIDE.md.
+
+## Ограниченная IP-достижимость
+
+```bash
+python scripts/run_underlay.py configs/star.yaml -n 20
+```
+
+В изолированном Linux network namespace временное правило nftables
+ограничивает доступ к одному адресу лабораторного узла. Сценарий
+проверяет TCP и аутентифицированный PING до, во время и после ограничения
+и сохраняет правила, счётчики и результаты. См. USERGUIDE.md.
+
+## Итоговая серия испытаний
+
+```bash
+python scripts/run_suite.py configs/star.yaml -n 20 --seed 42
+```
+
+Оркестратор запускает по пять независимых прогонов каждой из четырёх
+bootstrap-схем с одинаковой базовой конфигурацией, сохраняет индекс
+фактических результатов и проверяет достаточность объёма наблюдений.
+Параметры, порядок выполнения и формат результатов — в USERGUIDE.md.
+
+## Обработка результатов
+
+```bash
+python scripts/run_traffic.py configs/star.yaml -n 20 --seed 42
+python scripts/analyze_suite.py --suite data/runs/suite-YYYYMMDD-HHMMSS
+```
+
+Анализатор выбирает прогоны только из указанного индекса серии,
+формирует исходные наблюдения, описательную статистику и графики.
+Опциональные аргументы для анализа пула, стратегий, netem, underlay
+и протокольных накладных расходов описаны в USERGUIDE.md.
 
 ## Структура 
 ```text
@@ -138,11 +229,19 @@ overlay/
 ├── scripts/
 │   ├── ping_server.py / ping_client.py / smoke_ping.py
 │   ├── run_bootstrap.py
+│   ├── run_pool.py
+│   ├── run_netem.py
+│   ├── run_underlay.py
+│   ├── run_suite.py
+│   ├── run_traffic.py
+│   ├── analyze_suite.py
+│   ├── run_capture.py
 │   ├── run_scale.py
 │   ├── compare_relay_strategies.py
 │   └── analyze.py
 ├── src/overlay/
 │   ├── config.py
+│   ├── cli.py               интерактивная консоль
 │   ├── node.py              объединяет identity, DHT, store, tunnel
 │   ├── transport/
 │   │   ├── frame.py         24-байтовый заголовок, FrameBuffer
@@ -168,6 +267,7 @@ overlay/
 │   │   └── store.py         RecordStore с TTL и rollback
 │   ├── tunnel/
 │   │   ├── state.py / route.py / wire.py
+│   │   ├── pool.py          SecureTunnelPool
 │   │   ├── secure.py        SecureTunnel E2E
 │   │   └── relay_profile.py EMA успешности и задержки
 │   ├── app/

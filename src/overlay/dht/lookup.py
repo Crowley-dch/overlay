@@ -25,6 +25,7 @@ class LookupStats:
     errors: int = 0
     duration: float = 0.0
     candidates_seen: int = 0
+    queried_by_iteration: list[list[str]] = field(default_factory=list)
     result: list[Contact] = field(default_factory=list)
 
 
@@ -32,6 +33,7 @@ class LookupStats:
 class _Entry:
     contact: Contact
     queried: bool = False
+    failed: bool = False
 
 
 class IterativeLookup:
@@ -84,10 +86,12 @@ class IterativeLookup:
             )
 
             stats.iterations += 1
+            stats.queried_by_iteration.append([e.contact.node_id_hex for e in batch])
 
-            for r in results:
+            for entry, r in zip(batch, results):
                 stats.rpc_count += 1
                 if isinstance(r, BaseException):
+                    entry.failed = True
                     if isinstance(r, asyncio.TimeoutError):
                         stats.timeouts += 1
                     else:
@@ -104,7 +108,7 @@ class IterativeLookup:
             stats.candidates_seen = len(self._pool)
 
             sorted_pool = sorted(
-                self._pool.values(),
+                (e for e in self._pool.values() if not e.failed),
                 key=lambda e: xor_distance_int(e.contact.node_id, target),
             )
             closest_k = sorted_pool[: self._k]
@@ -112,7 +116,7 @@ class IterativeLookup:
                 break
 
         sorted_pool = sorted(
-            self._pool.values(),
+            (e for e in self._pool.values() if e.queried and not e.failed),
             key=lambda e: xor_distance_int(e.contact.node_id, target),
         )
         result = [e.contact for e in sorted_pool[: self._k]]

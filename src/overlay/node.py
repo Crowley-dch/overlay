@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import logging
+import hashlib
+import json
+from collections import OrderedDict, deque
 import time
 import secrets
 import asyncio
@@ -65,6 +68,7 @@ from overlay.dht.wire import (
     encode_store_response,
 )
 from overlay.tunnel import (
+    SecureTunnelPool,
     RelayState,
     SecureTunnel,
     SecureTunnelError,
@@ -91,9 +95,17 @@ class Node:
     def __init__(self, config: Config) -> None:
         self._config = config
         self._e2e_sessions: dict[bytes, SecureSession] = {}
+        # Bounded application deduplication survives tunnel/session replacement.
+        self._app_receipts: OrderedDict[
+            tuple[bytes, bytes], tuple[float, bytes, bytes]
+        ] = OrderedDict()
+        self._message_lock = asyncio.Lock()
+        self._inbox: deque[dict] = deque(maxlen=200)
+        self._publication_lock = asyncio.Lock()
         self._failed_relays: dict[bytes, float] = {}
         self._e2e_pending: dict[bytes, ResponderHandshake] = {}
         self._tunnel_routes: dict[bytes, TunnelRoute] = {}
+        self._tunnel_pools: set[SecureTunnelPool] = set()
         self._relay_states: dict[bytes, RelayState] = {}
         self._identity_store = IdentityStore(config.node.state_dir)
         self._identity = self._identity_store.load_or_create()
@@ -118,6 +130,12 @@ class Node:
         )
 
         self._store = RecordStore(
+            max_record_size=config.ttl.max_record_size,
+            default_ttl=config.ttl.record_ttl,
+        )
+        # Own published records are kept for republishing, independently
+        # of whether this node is selected as one of the DHT holders.
+        self._owned_records = RecordStore(
             max_record_size=config.ttl.max_record_size,
             default_ttl=config.ttl.record_ttl,
         )
@@ -179,7 +197,15 @@ class Node:
             except (asyncio.CancelledError, Exception):
                 pass
             self._maintenance_task = None
+        for pool in list(self._tunnel_pools):
+            await pool.close()
         await self._server.stop()
+        self._e2e_sessions.clear()
+        self._e2e_pending.clear()
+        self._relay_states.clear()
+        for route in self._tunnel_routes.values():
+            self._transition_tunnel(route, TunnelState.DEAD)
+        self._tunnel_routes.clear()
 
     async def _connect(self, contact: Contact) -> SecureConnection:
         transport = self._config.transport
@@ -487,39 +513,121 @@ class Node:
             secure.close()
             await secure.wait_closed()
 
+    def _publication_sequences(self) -> dict[str, int]:
+        path = Path(self._config.node.state_dir) / "publication_sequences.json"
+        if not path.exists():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or any(
+            type(value) is not int or value < 0 for value in data.values()
+        ):
+            raise ValueError("Некорректный файл номеров публикаций")
+        return data
+
+    def _remember_publication_sequence(self, key: bytes, seq: int) -> None:
+        path = Path(self._config.node.state_dir) / "publication_sequences.json"
+        data = self._publication_sequences()
+        if seq <= data.get(key.hex(), 0):
+            return
+        data[key.hex()] = seq
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(data), encoding="utf-8")
+        temporary.replace(path)
+
+    async def publish_self(self, alias: str | None = None) -> tuple[NodeRecord, int]:
+        from overlay.dht.record import build_record
+
+        async with self._publication_lock:
+            key = record_key_for_alias(alias) if alias is not None else record_key_for_node(self.node_id)
+            last = self._publication_sequences().get(key.hex(), 0)
+            seq = max(last + 1, time.time_ns())
+            host = f"[{self.host}]" if ":" in self.host else self.host
+            record = build_record(
+                node_id=self.node_id,
+                identity_public_key=self.identity.public_key_bytes(),
+                addresses=[f"{host}:{self.port}"],
+                sequence_number=seq,
+                ttl=self._config.ttl.record_ttl,
+                private_key=self.identity.private_key,
+                alias=alias,
+            )
+            return record, await self.put_record(record)
+
+    def get_inbox(self) -> list[dict]:
+        return [dict(row) for row in self._inbox]
+
+    def get_network_state(self) -> dict:
+        return {
+            "node_id": self.node_id.hex(),
+            "host": self.host,
+            "port": self.port,
+            "routing": self._routing.routing.buckets_info(),
+            "contacts": [
+                {"node_id": c.node_id_hex, "host": c.host, "port": c.port}
+                for c in self._routing.routing.all_contacts()
+            ],
+            "records": self._store.snapshot(),
+            "pools": [pool.snapshot() for pool in self._tunnel_pools],
+            "tunnels": [route.describe() for route in self._tunnel_routes.values()],
+            "profiles": self._relay_profiles.snapshot(),
+        }
+
     async def put_record(
         self,
         record: NodeRecord,
         *,
         replication_factor: int | None = None,
     ) -> int:
-        r = replication_factor or self._config.dht.replication_factor
-        if record.alias is not None:
-            key = record_key_for_alias(record.alias)
-        else:
-            key = record_key_for_node(record.node_id)
+        from overlay.dht.xor import xor_distance_int
 
-        self._store.put(key, record)
+        r = (self._config.dht.replication_factor
+             if replication_factor is None else replication_factor)
+        if r < 2:
+            raise ValueError("replication_factor должен быть >= 2")
+
+        record.validate(max_size=self._config.ttl.max_record_size)
+        key = record.dht_key()
+
+        if record.node_id == self.node_id:
+            self._owned_records.put(key, record)
+            self._remember_publication_sequence(key, record.sequence_number)
 
         candidates, _ = await self.lookup_node(key)
-        holders = [c for c in candidates if c.node_id != self._identity.node_id]
-        holders = holders[:r]
+        # Use only contacts discovered via DHT, never an orchestrator catalog.
+        pool = {c.node_id: c for c in self._routing.routing.all_contacts()}
+        pool.update({c.node_id: c for c in candidates})
+        pool[self.node_id] = self.self_contact()
 
-        successes = 1
+        ordered = sorted(
+            pool.values(),
+            key=lambda c: xor_distance_int(c.node_id, key),
+        )
+
+        holders = []
+        for contact in ordered:
+            if len(holders) == r:
+                break
+            if contact.node_id == self.node_id or await self.ping(contact):
+                holders.append(contact)
+
+        successes = 0
         for contact in holders:
             try:
-                ok = await self._store_rpc(contact, key, record)
+                if contact.node_id == self.node_id:
+                    self._store.put(key, record)
+                    ok = True
+                else:
+                    ok = await self._store_rpc(contact, key, record)
                 if ok:
                     successes += 1
             except Exception:
                 continue
 
         log.info(
-            "put_record key=%s seq=%d реплик=%d/%d",
-            key.hex()[:12],
-            record.sequence_number,
-            successes,
-            1 + len(holders),
+            "STORE key=%s seq=%d holders=%s confirmations=%d/%d",
+            key.hex(), record.sequence_number,
+            [c.node_id_hex for c in holders], successes, r,
         )
         if successes < 2:
             raise RuntimeError(
@@ -528,87 +636,144 @@ class Node:
         return successes
 
     async def get_record(self, key: bytes) -> NodeRecord | None:
-        local = self._store.get(key)
-        if local is not None:
-            return local
-
         from overlay.dht.xor import xor_distance_int
-        import asyncio as _asyncio
 
-        pool: dict[bytes, Contact] = {}
+        valid: list[NodeRecord] = []
+
+        def consider(record: NodeRecord | None) -> None:
+            if record is None:
+                return
+            try:
+                record.validate(max_size=self._config.ttl.max_record_size)
+                if record.dht_key() == key:
+                    valid.append(record)
+            except RecordError:
+                return
+
+        consider(self._store.get(key))
+        consider(self._owned_records.get(key))
+
+        pool = {
+            c.node_id: c for c in
+            self._routing.routing.closest(key, self._config.dht.k)
+            if c.node_id != self.node_id
+        }
         queried: set[bytes] = set()
-        for c in self._routing.routing.closest(key, self._config.dht.k):
-            if c.node_id != self._identity.node_id:
-                pool[c.node_id] = c
 
         while True:
-            candidates = [
-                c for nid, c in pool.items() if nid not in queried
-            ]
+            candidates = sorted(
+                (c for nid, c in pool.items() if nid not in queried),
+                key=lambda c: xor_distance_int(c.node_id, key),
+            )
             if not candidates:
                 break
-            candidates.sort(key=lambda c: xor_distance_int(c.node_id, key))
-            batch = candidates[: self._config.dht.alpha]
-            results = await _asyncio.gather(
+            batch = candidates[:self._config.dht.alpha]
+            queried.update(c.node_id for c in batch)
+            results = await asyncio.gather(
                 *(self._find_value_rpc(c, key) for c in batch),
                 return_exceptions=True,
             )
-            for c, r in zip(batch, results):
-                queried.add(c.node_id)
-                if isinstance(r, BaseException):
+            for response in results:
+                if isinstance(response, BaseException):
                     continue
-                record, closer = r
-                if record is not None:
-                    try:
-                        record.validate(
-                            max_size=self._config.ttl.max_record_size
-                        )
-                    except RecordError:
-                        continue
-                    self._store.put(key, record)
-                    return record
-                for cc in closer:
-                    if cc.node_id == self._identity.node_id:
-                        continue
-                    if cc.node_id not in pool and cc.node_id not in queried:
-                        pool[cc.node_id] = cc
-        return None
+                record, closer = response
+                consider(record)
+                for contact in closer:
+                    if contact.node_id != self.node_id:
+                        pool.setdefault(contact.node_id, contact)
+
+        if not valid:
+            return None
+
+        # Aliases have no global authority: do not silently select one
+        # owner when different owners claim the same alias.
+        if len({record.node_id for record in valid}) > 1:
+            log.warning("FIND_VALUE: конфликт владельцев key=%s", key.hex())
+            return None
+
+        latest = max(record.sequence_number for record in valid)
+        newest = [
+            record for record in valid
+            if record.sequence_number == latest
+        ]
+        if len({record.signature for record in newest}) != 1:
+            log.warning("FIND_VALUE: конфликт версий key=%s", key.hex())
+            return None
+
+        # Reads do not create an additional DHT replica.
+        return newest[0]
+
+    async def refresh_dht(self) -> None:
+        routing = self._routing.routing
+        contacts = routing.all_contacts()
+        bucket_indices = [b["index"] for b in routing.buckets_info()]
+        results = await asyncio.gather(
+            *(self.ping(c) for c in contacts),
+            return_exceptions=True,
+        )
+        removed = 0
+        for contact, alive in zip(contacts, results):
+            if alive is True:
+                routing.touch(contact.node_id)
+            elif routing.remove(contact.node_id):
+                removed += 1
+
+        # Generate one random target in every previously occupied bucket.
+        # Index is the common-prefix length, so flip the first differing bit.
+        own_id = int.from_bytes(self.node_id, "big")
+        for index in bucket_indices:
+            suffix_bits = len(self.node_id) * 8 - index - 1
+            distance = (1 << suffix_bits) | secrets.randbits(suffix_bits)
+            target = (own_id ^ distance).to_bytes(len(self.node_id), "big")
+            await self.lookup_node(target)
+        await self.lookup_node(self.node_id)
+        log.info(
+            "DHT refresh node=%s removed=%d contacts=%d",
+            self.node_id.hex(), removed, len(routing),
+        )
+
     async def _maintenance_loop(self) -> None:
         ttl_cfg = self._config.ttl
         cleanup_interval = max(1, min(60, ttl_cfg.record_ttl // 3))
         republish_interval = max(1, ttl_cfg.republish_interval)
+        refresh_interval = max(1, self._config.dht.refresh_interval)
         tick = 0.5
 
         last_cleanup = 0.0
         last_republish = 0.0
+        last_refresh = asyncio.get_running_loop().time()
 
-        try:
-            while True:
-                now = asyncio.get_running_loop().time()
+        while True:
+            now = asyncio.get_running_loop().time()
 
-                self._file_receiver.cleanup()
-                if now - last_cleanup >= cleanup_interval:
-                    removed = self._store.cleanup()
-                    if removed:
-                        log.info(
-                            "cleanup: удалено %d истёкших записей", removed
-                        )
-                    last_cleanup = now
+            self._file_receiver.cleanup()
+            self.cleanup_tunnels()
+            self._cleanup_app_receipts()
 
-                if now - last_republish >= republish_interval:
-                    await self._republish_own_records()
-                    last_republish = now
+            if now - last_cleanup >= cleanup_interval:
+                removed = self._store.cleanup()
+                if removed:
+                    log.info("cleanup: удалено %d истёкших записей", removed)
+                last_cleanup = now
 
-                await asyncio.sleep(tick)
-        except asyncio.CancelledError:
-            raise
+            if now - last_refresh >= refresh_interval:
+                try:
+                    await self.refresh_dht()
+                except Exception:
+                    log.exception("Ошибка DHT refresh")
+                last_refresh = asyncio.get_running_loop().time()
+
+            if now - last_republish >= republish_interval:
+                await self._republish_own_records()
+                last_republish = asyncio.get_running_loop().time()
+
+            await asyncio.sleep(tick)
+
     async def _republish_own_records(self) -> None:
         now = int(time.time())
         ttl = self._config.ttl.record_ttl
 
-        for key, record in self._store.items():
-            if record.node_id != self._identity.node_id:
-                continue
+        for key, record in self._owned_records.items():
             refreshed = NodeRecord(
                 node_id=record.node_id,
                 identity_public_key=record.identity_public_key,
@@ -621,15 +786,9 @@ class Node:
             refreshed.sign(self._identity.private_key)
             try:
                 await self.put_record(refreshed)
-                log.info(
-                    "republish key=%s seq=%d",
-                    key.hex()[:12],
-                    refreshed.sequence_number,
-                )
-            except Exception as e:
-                log.warning(
-                    "republish key=%s: %s", key.hex()[:12], e
-                )
+                log.info("republish key=%s seq=%d", key.hex(), refreshed.sequence_number)
+            except Exception as exc:
+                log.warning("republish key=%s: %s", key.hex(), exc)
     async def _send_error(
         self, conn: TransportLike, frame: Frame, message: str
     ) -> None:
@@ -641,6 +800,61 @@ class Node:
                 flags=FrameFlags.IS_RESPONSE | FrameFlags.IS_ERROR,
             )
         )
+    def _transition_tunnel(self, route: TunnelRoute, state: TunnelState) -> None:
+        old = route.state
+        route.state = state
+        log.info(
+            "tunnel=%s %s -> %s route=%s",
+            route.tunnel_id.hex(), old.value, state.value,
+            [hop.node_id_hex for hop in route.hops],
+        )
+
+    def mark_tunnel_degraded(self, tunnel_id: bytes) -> None:
+        route = self._tunnel_routes.get(tunnel_id)
+        if route is not None and route.state == TunnelState.ACTIVE:
+            self._transition_tunnel(route, TunnelState.DEGRADED)
+
+    def cleanup_tunnels(self) -> None:
+        for tid, route in list(self._tunnel_routes.items()):
+            if route.is_expired():
+                self._transition_tunnel(route, TunnelState.DEAD)
+                self._tunnel_routes.pop(tid, None)
+        for tid, relay in list(self._relay_states.items()):
+            if relay.is_expired():
+                self._relay_states.pop(tid, None)
+                self._e2e_sessions.pop(tid, None)
+                self._e2e_pending.pop(tid, None)
+
+    def _cleanup_app_receipts(self) -> None:
+        now = time.monotonic()
+        while self._app_receipts:
+            _, (expires, _, _) = next(iter(self._app_receipts.items()))
+            if expires > now and len(self._app_receipts) <= 16384:
+                break
+            self._app_receipts.popitem(last=False)
+
+    def record_message_event(
+        self, direction: str, message_id: bytes, peer_id: bytes,
+        tunnel_id: bytes, status: str, size: int,
+    ) -> None:
+        # Metadata only: neither plaintext, ciphertext nor keys are logged.
+        event = {
+            "time": time.time(),
+            "direction": direction,
+            "message_id": message_id.hex(),
+            "peer_id": peer_id.hex(),
+            "tunnel_id": tunnel_id.hex(),
+            "status": status,
+            "size": size,
+        }
+        try:
+            path = Path(self._config.node.state_dir) / "messages.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as file:
+                file.write(json.dumps(event, ensure_ascii=False) + "\n")
+        except OSError:
+            log.exception("Не удалось записать историю сообщения")
+
     def _select_relays(
         self,
         destination: Contact,
@@ -661,6 +875,9 @@ class Node:
         ]
         if not candidates:
             return []
+
+        for contact in candidates:
+            self._relay_profiles.observe_host(contact.node_id, contact.host)
 
         strategy = self._config.dht.relay_strategy
         if strategy == "random":
@@ -733,7 +950,7 @@ class Node:
                     },
                 )
                 if response.msg_type == MessageType.TUNNEL_BUILD_OK:
-                    return True
+                    return decode_tunnel_build_ok(response.payload) == tunnel_id
                 return False
             except RpcError:
                 return False
@@ -765,6 +982,7 @@ class Node:
         relay_count: int | None = None,
         ttl: int | None = None,
         exclude: set[bytes] | None = None,
+        _selected_relays: list[Contact] | None = None,
     ) -> TunnelRoute:
         settings = self._config.tunnel
         if relay_count is None:
@@ -773,11 +991,25 @@ class Node:
             ttl = settings.ttl
         if relay_count + 2 > settings.max_hops:
             raise ValueError("Маршрут превышает max_hops")
-        if relay_count < 1:
-            raise ValueError("нужен хотя бы один ретранслятор")
-        relays = self._select_relays(
-            destination, relay_count, exclude=exclude
-        )
+        if relay_count < 2:
+            raise ValueError("нужно не менее двух ретрансляторов")
+        if not 0 < ttl <= settings.ttl:
+            raise ValueError("TTL вне допустимого диапазона")
+        if _selected_relays is None:
+            relays = self._select_relays(
+                destination, relay_count, exclude=exclude
+            )
+        else:
+            relays = list(_selected_relays)
+            allowed = {
+                c.node_id for c in self._select_relays(
+                    destination, len(self._routing.routing), exclude=exclude
+                )
+            }
+            if len(relays) != relay_count or any(
+                c.node_id not in allowed for c in relays
+            ):
+                raise ValueError("Ретрансляторы должны быть известными контактами DHT")
         if len(relays) < relay_count:
             raise RuntimeError(
                 f"недостаточно ретрансляторов: {len(relays)} < {relay_count}"
@@ -810,11 +1042,16 @@ class Node:
                 log.warning("build exception: %r", r)
                 continue
             hop, ok, latency = r
+            is_relay = hop.node_id != destination.node_id
+            if is_relay:
+                self._relay_profiles.observe_host(hop.node_id, hop.host)
             if ok:
-                self._relay_profiles.record_success(hop.node_id, latency)
+                if is_relay:
+                    self._relay_profiles.record_success(hop.node_id, latency)
                 ok_count += 1
             else:
-                self._relay_profiles.record_failure(hop.node_id)
+                if is_relay:
+                    self._relay_profiles.record_failure(hop.node_id)
                 log.warning(
                     "build fail to hop %s (latency=%.3fs)",
                     hop.node_id_hex[:12],
@@ -822,7 +1059,7 @@ class Node:
                 )
 
         if ok_count == len(hops) - 1:
-            route.state = TunnelState.ACTIVE
+            self._transition_tunnel(route, TunnelState.ACTIVE)
             self._tunnel_routes[tunnel_id] = route
             log.info(
                 "Туннель %s построен: %d ретрансляторов",
@@ -830,7 +1067,7 @@ class Node:
                 route.relay_count,
             )
         else:
-            route.state = TunnelState.DEAD
+            self._transition_tunnel(route, TunnelState.DEAD)
             await self._send_tunnel_close_to_hops(hops[1:], tunnel_id)
             log.warning(
                 "Туннель %s не построен: %d/%d подтверждений",
@@ -874,14 +1111,25 @@ class Node:
         route = self._tunnel_routes.get(tunnel_id)
         if route is None:
             raise RuntimeError("Неизвестный tunnel_id")
+        if route.is_expired():
+            self.mark_tunnel_degraded(tunnel_id)
+            raise RuntimeError("TTL туннеля истёк")
         if route.state != TunnelState.ACTIVE:
             raise RuntimeError(f"Туннель в состоянии {route.state.value}")
+        if not encrypted:
+            try:
+                inner = Frame.decode(payload)
+            except FrameError as exc:
+                raise RuntimeError("Незащищённые прикладные данные запрещены") from exc
+            if inner.msg_type not in {
+                MessageType.HANDSHAKE_INIT, MessageType.HANDSHAKE_FINISH,
+            }:
+                raise RuntimeError("Разрешены только кадры handshake до E2E")
 
         message_id = secrets.token_bytes(16)
-        first_relay = route.hops[1]
-
-        secure = await self._connect(first_relay)
+        secure = None
         try:
+            secure = await self._connect(route.hops[1])
             rpc = RpcClient(secure, default_timeout=timeout)
             await rpc.start()
             try:
@@ -892,30 +1140,33 @@ class Node:
                     ),
                     expected_response_types={MessageType.TUNNEL_ACK},
                 )
-                (
-                    ack_tunnel_id,
-                    ack_message_id,
-                    ack_payload,
-                    _,
-                ) = decode_tunnel_ack(response.payload)
-                if ack_tunnel_id != tunnel_id:
-                    raise RuntimeError("ACK с чужим tunnel_id")
-                if ack_message_id != message_id:
-                    raise RuntimeError("ACK с чужим message_id")
+                ack_tid, ack_id, ack_payload, ack_encrypted = decode_tunnel_ack(
+                    response.payload
+                )
+                if ack_tid != tunnel_id or ack_id != message_id:
+                    raise RuntimeError("ACK не соответствует запросу")
+                if ack_encrypted != encrypted:
+                    raise RuntimeError("ACK не соответствует режиму передачи")
                 return ack_payload
             finally:
                 await rpc.stop()
+        except Exception:
+            self.mark_tunnel_degraded(tunnel_id)
+            raise
         finally:
-            secure.close()
-            await secure.wait_closed()
+            if secure is not None:
+                secure.close()
+                await secure.wait_closed()
 
     async def close_tunnel(self, tunnel_id: bytes) -> None:
         route = self._tunnel_routes.pop(tunnel_id, None)
         if route is None:
             return
-        route.state = TunnelState.CLOSING
-        await self._send_tunnel_close_to_hops(route.hops[1:], tunnel_id)
-        route.state = TunnelState.DEAD
+        self._transition_tunnel(route, TunnelState.CLOSING)
+        try:
+            await self._send_tunnel_close_to_hops(route.hops[1:], tunnel_id)
+        finally:
+            self._transition_tunnel(route, TunnelState.DEAD)
 
     async def _on_tunnel_build(
         self, conn: TransportLike, frame: Frame
@@ -926,8 +1177,21 @@ class Node:
             await self._send_error(conn, frame, str(e))
             return
         tunnel_id = data["tunnel_id"]
-        if data["max_hops"] > self._config.tunnel.max_hops:
-            await self._send_error(conn, frame, "Маршрут превышает max_hops")
+        if not 4 <= data["max_hops"] <= self._config.tunnel.max_hops:
+            await self._send_error(conn, frame, "Недопустимый max_hops")
+            return
+        if not 0 < data["ttl"] <= self._config.tunnel.ttl:
+            await self._send_error(conn, frame, "Недопустимый TTL")
+            return
+        prev_hop, next_hop = data["prev_hop"], data["next_hop"]
+        if (
+            prev_hop is None
+            or prev_hop.node_id == self.node_id
+            or (next_hop is not None and next_hop.node_id in {
+                self.node_id, prev_hop.node_id,
+            })
+        ):
+            await self._send_error(conn, frame, "Некорректные хопы")
             return
         if tunnel_id in self._relay_states:
             await conn.send(
@@ -947,6 +1211,7 @@ class Node:
             next_hop=data["next_hop"],
             max_hops=data["max_hops"],
             expires_at=time.time() + data["ttl"],
+            initiator_id=conn.session.peer_node_id,
         )
         log.info(
             "Relay %s: tunnel %s accepted (prev=%s, next=%s)",
@@ -980,31 +1245,45 @@ class Node:
             await self._send_error(conn, frame, "unknown tunnel_id")
             return
 
-        if relay.was_seen(message_id):
-            await conn.send(
-                Frame(
-                    msg_type=MessageType.TUNNEL_ACK,
-                    request_id=frame.request_id,
-                    payload=encode_tunnel_ack(
-                        tunnel_id, message_id, b"", encrypted=False
-                    ),
-                    flags=FrameFlags.IS_RESPONSE,
-                )
-            )
+        if relay.is_expired():
+            self.cleanup_tunnels()
+            await self._send_error(conn, frame, "TTL туннеля истёк")
             return
 
+        if relay.prev_hop is None or conn.session.peer_node_id != relay.prev_hop.node_id:
+            await self._send_error(conn, frame, "Неожиданный предыдущий хоп")
+            return
+
+        if relay.was_seen(message_id):
+            await self._send_error(conn, frame, "Повтор кадра ретрансляции")
+            return
+
+        if not encrypted:
+            try:
+                inner = Frame.decode(payload)
+                if inner.msg_type not in {
+                    MessageType.HANDSHAKE_INIT, MessageType.HANDSHAKE_FINISH,
+                }:
+                    raise RuntimeError("Недопустимый открытый кадр")
+            except Exception:
+                await self._send_error(conn, frame, "Открытые прикладные данные запрещены")
+                return
+
         if relay.is_destination:
-            response_payload = await self._handle_e2e_data(
-                tunnel_id, payload, encrypted
-            )
+            try:
+                response_payload = await self._handle_e2e_data(
+                    tunnel_id, payload, encrypted
+                )
+            except Exception as exc:
+                log.warning("E2E кадр отклонён: %s", type(exc).__name__)
+                await self._send_error(conn, frame, "E2E кадр отклонён")
+                return
             await conn.send(
                 Frame(
                     msg_type=MessageType.TUNNEL_ACK,
                     request_id=frame.request_id,
                     payload=encode_tunnel_ack(
-                        tunnel_id,
-                        message_id,
-                        response_payload,
+                        tunnel_id, message_id, response_payload,
                         encrypted=encrypted,
                     ),
                     flags=FrameFlags.IS_RESPONSE,
@@ -1061,47 +1340,59 @@ class Node:
             tunnel_id = decode_tunnel_close(frame.payload)
         except TunnelWireError:
             return
+        relay = self._relay_states.get(tunnel_id)
+        if relay is None or conn.session.peer_node_id != relay.initiator_id:
+            return
         self._relay_states.pop(tunnel_id, None)
-        self._tunnel_routes.pop(tunnel_id, None)
         self._e2e_sessions.pop(tunnel_id, None)
         self._e2e_pending.pop(tunnel_id, None)
         log.info("Tunnel %s closed", tunnel_id.hex()[:12])
+    @staticmethod
+    def _encode_e2e_ack(session: SecureSession, request_id: bytes, result: bytes) -> bytes:
+        response = Frame(
+            msg_type=MessageType.APP_ACK,
+            request_id=request_id,
+            payload=result,
+        ).encode()
+        sid = session.session_id
+        pre = session.send_aead.send_counter
+        counter, ciphertext = session.send_aead.encrypt(
+            response, aad=sid + pre.to_bytes(8, "big")
+        )
+        return sid + counter.to_bytes(8, "big") + ciphertext
+
     async def _handle_e2e_data(
-        self,
-        tunnel_id: bytes,
-        payload: bytes,
-        encrypted: bool,
+        self, tunnel_id: bytes, payload: bytes, encrypted: bool,
     ) -> bytes:
+        relay = self._relay_states.get(tunnel_id)
+        if relay is None or relay.is_expired() or not relay.is_destination:
+            raise RuntimeError("Туннель недоступен")
+
         if not encrypted:
-            try:
-                inner_frame = Frame.decode(payload)
-            except FrameError:
-                return b"delivered:" + payload[:32]
+            inner_frame = Frame.decode(payload)
             if inner_frame.msg_type == MessageType.HANDSHAKE_INIT:
+                if tunnel_id in self._e2e_sessions or tunnel_id in self._e2e_pending:
+                    raise RuntimeError("Handshake уже начат")
                 hs = ResponderHandshake(self._identity)
                 ack = hs.process_hello(inner_frame.payload)
+                if hs.session is None or hs.session.peer_node_id != relay.initiator_id:
+                    raise RuntimeError("E2E инициатор не соответствует владельцу туннеля")
                 self._e2e_pending[tunnel_id] = hs
-                response_inner = Frame(
+                return Frame(
                     msg_type=MessageType.HANDSHAKE_ACK,
                     request_id=inner_frame.request_id,
                     payload=ack,
                 ).encode()
-                return response_inner
             if inner_frame.msg_type == MessageType.HANDSHAKE_FINISH:
                 hs = self._e2e_pending.pop(tunnel_id, None)
-                if hs is not None:
-                    hs.process_finish(inner_frame.payload)
-                    if hs.session is not None:
-                        self._e2e_sessions[tunnel_id] = hs.session
-                response_inner = Frame(
-                    msg_type=MessageType.APP_ACK,
-                    request_id=inner_frame.request_id,
-                    payload=b"",
-                ).encode()
-                return response_inner
-            raise RuntimeError(
-                f"Неизвестный plaintext inner type: {inner_frame.msg_type}"
-            )
+                if hs is None:
+                    raise RuntimeError("HANDSHAKE_FINISH без HANDSHAKE_INIT")
+                hs.process_finish(inner_frame.payload)
+                if hs.session is None:
+                    raise RuntimeError("E2E сессия не создана")
+                self._e2e_sessions[tunnel_id] = hs.session
+                return self._encode_e2e_ack(hs.session, inner_frame.request_id, b"")
+            raise RuntimeError("Незащищённые прикладные данные запрещены")
 
         session = self._e2e_sessions.get(tunnel_id)
         if session is None:
@@ -1110,30 +1401,59 @@ class Node:
             raise RuntimeError("E2E payload слишком короткий")
         sid = payload[:16]
         counter = int.from_bytes(payload[16:24], "big")
-        ct = payload[24:]
         if sid != session.session_id:
             raise RuntimeError("session_id не совпадает")
-        aad = sid + counter.to_bytes(8, "big")
-        inner_bytes = session.recv_aead.decrypt(counter, ct, aad=aad)
-        inner_frame = Frame.decode(inner_bytes)
-
-        if inner_frame.msg_type != MessageType.APP_MESSAGE:
-            raise RuntimeError(
-                f"Ожидался APP_MESSAGE, получен {inner_frame.msg_type}"
+        inner_frame = Frame.decode(
+            session.recv_aead.decrypt(
+                counter, payload[24:], aad=sid + counter.to_bytes(8, "big")
             )
-        result = await self._on_app_message(inner_frame)
-
-        response_inner = Frame(
-            msg_type=MessageType.APP_ACK,
-            request_id=inner_frame.request_id,
-            payload=result,
-        ).encode()
-        pre = session.send_aead.send_counter
-        resp_aad = sid + pre.to_bytes(8, "big")
-        resp_counter, resp_ct = session.send_aead.encrypt(
-            response_inner, aad=resp_aad
         )
-        return sid + resp_counter.to_bytes(8, "big") + resp_ct
+        if inner_frame.msg_type != MessageType.APP_MESSAGE:
+            raise RuntimeError("Ожидался APP_MESSAGE")
+
+        # Deduplicate by authenticated peer and stable application message ID,
+        # not by a tunnel ID or AEAD session counter.
+        key = (session.peer_node_id, inner_frame.request_id)
+        digest = hashlib.sha256(inner_frame.payload).digest()
+        async with self._message_lock:
+            self._cleanup_app_receipts()
+            cached = self._app_receipts.get(key)
+            if cached is not None:
+                _, existing_digest, result = cached
+                if existing_digest != digest:
+                    raise RuntimeError("message_id повторён с другим payload")
+                status = "duplicate"
+            else:
+                result = await self._on_app_message(inner_frame)
+                self._app_receipts[key] = (
+                    time.monotonic() + max(600, 2 * self._config.tunnel.ttl),
+                    digest,
+                    result,
+                )
+                self._cleanup_app_receipts()
+                status = "delivered"
+                # Text is available to the local UI, but not written to
+                # diagnostic history or experimental files.
+                try:
+                    from overlay.app.file import decode_app_payload
+                    app = decode_app_payload(inner_frame.payload)
+                    if app.get("kind") == "text" and result == b"ok":
+                        self._inbox.append({
+                            "time": time.time(),
+                            "sender": session.peer_node_id.hex(),
+                            "message_id": inner_frame.request_id.hex(),
+                            "text": app["text"],
+                        })
+                except (ValueError, KeyError, TypeError):
+                    pass
+                except Exception:
+                    # Raw diagnostic payloads and file chunks are not inbox text.
+                    pass
+            self.record_message_event(
+                "received", inner_frame.request_id, session.peer_node_id,
+                tunnel_id, status, len(inner_frame.payload),
+            )
+        return self._encode_e2e_ack(session, inner_frame.request_id, result)
 
     async def _on_app_message(self, inner_frame: Frame) -> bytes:
         from overlay.app.file import FileError, decode_app_payload
@@ -1148,63 +1468,83 @@ class Node:
         destination: Contact,
         relay_count: int | None = None,
         exclude: set[bytes] | None = None,
+        _selected_relays: list[Contact] | None = None,
     ) -> SecureTunnel:
+        options = {}
+        if _selected_relays is not None:
+            options["_selected_relays"] = _selected_relays
         route = await self.build_tunnel(
-            destination, relay_count=relay_count, exclude=exclude
+            destination, relay_count=relay_count, exclude=exclude, **options
         )
         if route.state != TunnelState.ACTIVE:
             raise RuntimeError(
                 f"Не удалось построить туннель (state={route.state.value})"
             )
 
-        initiator = InitiatorHandshake(self._identity)
-        hello = initiator.create_hello()
-        inner_hello = Frame(
-            msg_type=MessageType.HANDSHAKE_INIT,
-            request_id=secrets.token_bytes(16),
-            payload=hello,
-        ).encode()
-
-        ack_payload = await self.send_via_tunnel(
-            route.tunnel_id, inner_hello, encrypted=False
-        )
-        inner_ack = Frame.decode(ack_payload)
-        if inner_ack.msg_type != MessageType.HANDSHAKE_ACK:
-            await self.close_tunnel(route.tunnel_id)
-            raise RuntimeError(
-                f"Ожидался HANDSHAKE_ACK, получен {inner_ack.msg_type}"
+        secure = None
+        try:
+            initiator = InitiatorHandshake(self._identity)
+            hello_id = secrets.token_bytes(16)
+            inner_hello = Frame(
+                msg_type=MessageType.HANDSHAKE_INIT,
+                request_id=hello_id,
+                payload=initiator.create_hello(),
+            ).encode()
+            ack_payload = await self.send_via_tunnel(
+                route.tunnel_id, inner_hello, encrypted=False
             )
+            inner_ack = Frame.decode(ack_payload)
+            if (
+                inner_ack.msg_type != MessageType.HANDSHAKE_ACK
+                or inner_ack.request_id != hello_id
+            ):
+                raise RuntimeError("Некорректный HANDSHAKE_ACK")
+            finish = initiator.process_hello_ack(inner_ack.payload)
+            if initiator.session is None:
+                raise RuntimeError("E2E сессия не создана")
+            if initiator.session.peer_node_id != destination.node_id:
+                raise RuntimeError("NodeID E2E получателя не совпадает с назначением")
 
-        finish = initiator.process_hello_ack(inner_ack.payload)
-        inner_finish = Frame(
-            msg_type=MessageType.HANDSHAKE_FINISH,
-            request_id=secrets.token_bytes(16),
-            payload=finish,
-        ).encode()
-        await self.send_via_tunnel(
-            route.tunnel_id, inner_finish, encrypted=False
-        )
-
-        if initiator.session is None:
+            secure = SecureTunnel(
+                self, route.tunnel_id, destination,
+                initiator.session, route.relay_count,
+            )
+            finish_id = secrets.token_bytes(16)
+            inner_finish = Frame(
+                msg_type=MessageType.HANDSHAKE_FINISH,
+                request_id=finish_id,
+                payload=finish,
+            ).encode()
+            finish_ack = await self.send_via_tunnel(
+                route.tunnel_id, inner_finish, encrypted=False
+            )
+            if secure._unwrap_ack(finish_ack, finish_id) != b"":
+                raise RuntimeError("Некорректное подтверждение E2E handshake")
+            log.info(
+                "E2E handshake через туннель %s с %s завершён",
+                route.tunnel_id.hex(), destination.node_id.hex(),
+            )
+            return secure
+        except BaseException:
+            if secure is not None:
+                secure.close()
             await self.close_tunnel(route.tunnel_id)
-            raise RuntimeError("E2E сессия не создана")
+            raise
 
-        log.info(
-            "E2E handshake через туннель %s с %s: session=%s",
-            route.tunnel_id.hex()[:12],
-            destination.node_id_hex[:12],
-            initiator.session.session_id.hex(),
-        )
-
-        return SecureTunnel(
-            self,
-            route.tunnel_id,
-            destination,
-            initiator.session,
-            route.relay_count,
-        )
     async def close_secure_tunnel(self, secure: SecureTunnel) -> None:
         secure.close()
-        self._e2e_sessions.pop(secure.tunnel_id, None)
-        self._e2e_pending.pop(secure.tunnel_id, None)
         await self.close_tunnel(secure.tunnel_id)
+
+
+    async def open_tunnel_pool(
+        self, destination: Contact, *, size: int | None = None,
+        relay_count: int | None = None,
+    ) -> SecureTunnelPool:
+        pool = SecureTunnelPool(
+            self, destination,
+            self._config.tunnel.pool_size if size is None else size,
+            self._config.tunnel.relay_count if relay_count is None else relay_count,
+        )
+        await pool.start()
+        self._tunnel_pools.add(pool)
+        return pool

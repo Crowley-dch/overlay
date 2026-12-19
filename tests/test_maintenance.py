@@ -189,3 +189,18 @@ def test_maintenance_loop_runs_republish_with_short_interval(tmp_path: Path):
             await _stop_network(nodes)
 
     _run(scenario())
+
+def test_refresh_dht_removes_dead_contact(tmp_path):
+    async def scenario():
+        nodes = await _start_network(tmp_path, 3)
+        a, b, c = nodes
+        try:
+            await a.routing.add_contact(b.self_contact())
+            await a.routing.add_contact(c.self_contact())
+            await b.stop()
+            await a.refresh_dht()
+            assert a.routing.routing.get(b.node_id) is None
+            assert a.routing.routing.get(c.node_id) is not None
+        finally:
+            await _stop_network(nodes)
+    _run(scenario())

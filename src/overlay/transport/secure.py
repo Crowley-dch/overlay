@@ -205,6 +205,7 @@ class SecureConnection:
 
     def close(self) -> None:
         self._closed = True
+        self._session = None
         self._conn.close()
 
     async def wait_closed(self) -> None:

@@ -119,6 +119,8 @@ class Config:
             raise ValueError("dht.relay_strategy должен быть rating или random")
         if self.ttl.republish_interval * 2 > self.ttl.record_ttl:
             raise ValueError("republish_interval не должен превышать половину record_ttl")
+        if self.tunnel.relay_count < 2:
+            raise ValueError("tunnel.relay_count должен быть не меньше двух")
         if self.tunnel.relay_count + 2 > self.tunnel.max_hops:
             raise ValueError("max_hops должен учитывать оба конца маршрута")
         if self.files.chunk_size > CHUNK_SIZE:

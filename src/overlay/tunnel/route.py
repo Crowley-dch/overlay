@@ -8,7 +8,7 @@ from overlay.tunnel.state import TunnelState
 
 TUNNEL_ID_LEN = 16
 DEFAULT_TUNNEL_TTL = 300
-MIN_RELAYS = 1
+MIN_RELAYS = 2
 
 
 class TunnelRouteError(Exception):
@@ -84,6 +84,7 @@ class RelayState:
     max_hops: int
     expires_at: float
     seen_message_ids: set[bytes] = field(default_factory=set)
+    initiator_id: bytes | None = None
 
     def is_expired(self, now: float | None = None) -> bool:
         current = time.time() if now is None else now
