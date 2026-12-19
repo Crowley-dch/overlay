@@ -5,6 +5,7 @@ import asyncio
 import copy
 import json
 import logging
+import random
 import secrets
 import statistics
 import time
@@ -13,7 +14,7 @@ from pathlib import Path
 from overlay.bootstrap import BootstrapPlan, build_plan
 from overlay.config import load_config
 from overlay.dht.contact import Contact
-from overlay.dht.record import build_record, record_key_for_node
+from overlay.dht.record import build_record, record_key_for_alias, record_key_for_node
 from overlay.metrics.writer import new_run_dir, write_json, write_jsonl
 from overlay.node import Node
 from overlay.tunnel import TunnelState
@@ -56,6 +57,7 @@ async def _start_network(
     cfg_path: str,
     n: int,
     run_dir: Path,
+    scheme: str | None = None,
 ) -> tuple[list[Node], "BootstrapPlan", float]:
     cfg = load_config(cfg_path)
     started = time.monotonic()
@@ -71,7 +73,7 @@ async def _start_network(
         await node.start()
 
     contacts = [node.self_contact() for node in nodes]
-    plan = build_plan(cfg.bootstrap.scheme, contacts)
+    plan = build_plan(scheme or cfg.bootstrap.scheme, contacts)
     node_by_id = {c.node_id_hex: node for c, node in zip(contacts, nodes)}
 
     for node_id_hex in plan.launch_order:
@@ -122,34 +124,35 @@ async def _wait_convergence(
     stability_threshold: float = 0.10,
 ) -> dict:
     history: list[dict] = []
-    prev_contacts: list[int] | None = None
+    prev_total: int | None = None
+    prev_success = False
+    started = time.monotonic()
     for round_idx in range(max_rounds):
         result = await _convergence_round(nodes)
         result["round"] = round_idx
         contacts_per_node = [len(n.routing.routing) for n in nodes]
         result["contacts_per_node"] = contacts_per_node
+        total = sum(contacts_per_node)
+        success = result["success_rate"] >= success_threshold
+        change = (
+            abs(total - prev_total) / max(prev_total, 1)
+            if prev_total is not None else None
+        )
+        result["contact_change_ratio"] = change
         history.append(result)
-
-        if result["success_rate"] < success_threshold:
-            prev_contacts = contacts_per_node
-            continue
-
-        if prev_contacts is not None:
-            changes = [
-                abs(a - b) / max(a, b, 1)
-                for a, b in zip(contacts_per_node, prev_contacts)
-            ]
-            if max(changes) <= stability_threshold:
-                return {
-                    "converged": True,
-                    "rounds": history,
-                    "rounds_used": round_idx + 1,
-                }
-        prev_contacts = contacts_per_node
+        if success and prev_success and change is not None and change <= stability_threshold:
+            return {
+                "converged": True,
+                "rounds": history,
+                "rounds_used": round_idx + 1,
+                "duration": time.monotonic() - started,
+            }
+        prev_total, prev_success = total, success
     return {
         "converged": False,
         "rounds": history,
         "rounds_used": len(history),
+        "duration": time.monotonic() - started,
     }
 
 
@@ -165,37 +168,46 @@ async def _nondegeneracy_check(
     ratio_below = below_n_minus_1 / n
 
     sample_lookups: list[dict] = []
-    for _ in range(40):
+    # The orchestrator may know all node IDs; the nodes themselves only use DHT.
+    pairs = [(a, b) for a in nodes for b in nodes if a is not b]
+    random.shuffle(pairs)
+    for initiator, target in pairs:
         if len(sample_lookups) >= 30:
             break
-        initiator = secrets.choice(nodes)
-        target = secrets.choice(nodes)
-        if initiator is target:
-            continue
         if initiator.routing.routing.get(target.node_id) is not None:
             continue
         try:
             result, stats = await initiator.lookup_node(target.node_id)
             found = target.node_id in {c.node_id for c in result}
+            intermediate = any(
+                nid not in {initiator.node_id.hex(), target.node_id.hex()}
+                for batch in stats.queried_by_iteration for nid in batch
+            )
             sample_lookups.append({
+                "lookup_id": stats.lookup_id,
                 "initiator": initiator.node_id.hex(),
                 "target": target.node_id.hex(),
+                "was_known_before": False,
                 "found": found,
                 "iterations": stats.iterations,
                 "rpc_count": stats.rpc_count,
+                "queried_by_iteration": stats.queried_by_iteration,
+                "timeouts": stats.timeouts,
+                "errors": stats.errors,
                 "duration": stats.duration,
-                "used_intermediate": stats.rpc_count >= 1,
+                "used_intermediate": intermediate,
             })
         except Exception as e:
             sample_lookups.append({
                 "initiator": initiator.node_id.hex(),
                 "target": target.node_id.hex(),
+                "was_known_before": False,
                 "found": False,
                 "error": str(e),
             })
 
-    all_intermediate = all(
-        s.get("used_intermediate", False) for s in sample_lookups if s.get("found")
+    all_intermediate = len(sample_lookups) >= 30 and all(
+        s.get("found") and s.get("used_intermediate") for s in sample_lookups
     )
 
     return {
@@ -208,6 +220,7 @@ async def _nondegeneracy_check(
         "sample_lookups_count": len(sample_lookups),
         "sample_lookups_found": sum(1 for s in sample_lookups if s.get("found")),
         "sample_lookups_used_intermediate": all_intermediate,
+        "sample_criterion_met": all_intermediate,
         "sample_lookups": sample_lookups,
         "convergence_success_rate": convergence_round["success_rate"],
     }
@@ -221,16 +234,11 @@ async def _lookup_series(
     attempts = 0
     while len(records) < count and attempts < count * 20:
         attempts += 1
-        initiator = secrets.choice(nodes)
-        target = secrets.choice(nodes)
-        if initiator is target:
-            continue
+        initiator, target = random.sample(nodes, 2)
         try:
+            was_known = initiator.routing.routing.get(target.node_id) is not None
             result, stats = await initiator.lookup_node(target.node_id)
             found = target.node_id in {c.node_id for c in result}
-            was_known = (
-                initiator.routing.routing.get(target.node_id) is not None
-            )
             records.append({
                 "lookup_id": stats.lookup_id,
                 "initiator": initiator.node_id.hex(),
@@ -242,6 +250,7 @@ async def _lookup_series(
                 "timeouts": stats.timeouts,
                 "errors": stats.errors,
                 "candidates_seen": stats.candidates_seen,
+                "queried_by_iteration": stats.queried_by_iteration,
                 "duration": stats.duration,
             })
         except Exception as e:
@@ -259,8 +268,9 @@ async def _store_failure_series(
     count: int = 5,
 ) -> list[dict]:
     results: list[dict] = []
+    owners = random.sample(nodes, min(count, len(nodes)))
     for attempt in range(count):
-        owner = secrets.choice(nodes)
+        owner = owners[attempt % len(owners)]
         record = build_record(
             node_id=owner.node_id,
             identity_public_key=owner.identity.public_key_bytes(),
@@ -271,46 +281,36 @@ async def _store_failure_series(
         )
         key = record_key_for_node(owner.node_id)
         started = time.monotonic()
-        try:
-            replicas = await owner.put_record(record)
-        except Exception as e:
-            results.append({"error": str(e), "attempt": attempt})
-            continue
-        put_duration = time.monotonic() - started
-
+        result = {"attempt": attempt, "found_after_failure": False, "injected": False}
         holder = None
-        for node in nodes:
-            if node is owner:
-                continue
-            if node.store.get(key) is not None:
-                holder = node
-                break
-
-        if holder is None:
-            results.append({
-                "attempt": attempt,
-                "replicas": replicas,
-                "error": "no holder found",
-            })
-            continue
-
-        holder_was = holder.node_id.hex()
-        await holder.stop()
-
-        reader = secrets.choice(
-            [n for n in nodes if n is not holder and n is not owner]
-        )
-        started = time.monotonic()
-        got = await reader.get_record(key)
-        get_duration = time.monotonic() - started
-        results.append({
-            "attempt": attempt,
-            "replicas": replicas,
-            "holder": holder_was,
-            "found_after_failure": got is not None and got.node_id == owner.node_id,
-            "put_duration": put_duration,
-            "get_duration": get_duration,
-        })
+        try:
+            result["replicas"] = await owner.put_record(record)
+            result["put_duration"] = time.monotonic() - started
+            holders = [n for n in nodes if n.store.get(key) is not None]
+            readers = [n for n in nodes if n not in holders and n is not owner]
+            eligible = [n for n in holders if n is not owner]
+            if not eligible or not readers:
+                raise RuntimeError("no remote holder or uncached reader")
+            holder = random.choice(eligible)
+            reader = random.choice(readers)
+            result["holder"] = holder.node_id.hex()
+            result["reader"] = reader.node_id.hex()
+            result["holders_before"] = [n.node_id.hex() for n in holders]
+            await holder.stop()
+            result["injected"] = True
+            started = time.monotonic()
+            got = await reader.get_record(key)
+            result["get_duration"] = time.monotonic() - started
+            result["found_after_failure"] = (
+                got is not None and got.node_id == owner.node_id
+                and got.sequence_number >= record.sequence_number
+            )
+        except Exception as exc:
+            result["error"] = repr(exc)
+        finally:
+            if result["injected"]:
+                await holder.start()
+        results.append(result)
     return results
 
 
@@ -323,51 +323,53 @@ async def _relay_failure_series(
     for attempt in range(count):
         if len(nodes) < relay_count + 3:
             break
-        initiator = secrets.choice(nodes)
-        destination_candidates = [
-            n for n in nodes if n is not initiator
-        ]
-        if not destination_candidates:
-            continue
-        destination = secrets.choice(destination_candidates)
+        initiator, destination = random.sample(nodes, 2)
+        result = {"attempt": attempt, "recovered": False, "injected": False}
+        secure = None
+        relay_node = None
         try:
             secure = await initiator.open_secure_tunnel(
                 destination.self_contact(), relay_count=relay_count
             )
-        except Exception as e:
-            results.append({"attempt": attempt, "error": str(e)})
-            continue
-
-        old_tunnel = secure.tunnel_id
-        route = initiator._tunnel_routes.get(old_tunnel)
-        if route is None or not route.relays:
-            results.append({"attempt": attempt, "error": "no relays"})
-            continue
-
-        relay = route.relays[min(1, len(route.relays) - 1)]
-        relay_node = next(n for n in nodes if n.node_id == relay.node_id)
-        await relay_node.stop()
-
-
-        started = time.monotonic()
-        try:
-            resp = await secure.send_message(f"recover-{attempt}".encode())
-            recovered = True
-            resp_preview = resp[:32].decode("utf-8", "replace")
-        except Exception as e:
-            recovered = False
-            resp_preview = f"EXC {type(e).__name__}: {e}"
-        recovery_duration = time.monotonic() - started
-
-        results.append({
-            "attempt": attempt,
-            "old_tunnel_id": old_tunnel.hex(),
-            "new_tunnel_id": secure.tunnel_id.hex(),
-            "killed_relay": relay.node_id_hex if hasattr(relay, "node_id_hex") else relay.node_id.hex(),
-            "recovered": recovered,
-            "recovery_duration": recovery_duration,
-            "response": resp_preview,
-        })
+            old_tunnel = secure.tunnel_id
+            route = initiator._tunnel_routes.get(old_tunnel)
+            if route is None or not route.relays:
+                raise RuntimeError("no relays")
+            result["old_tunnel_id"] = old_tunnel.hex()
+            result["old_route"] = [h.node_id_hex for h in route.hops]
+            relay = random.choice(route.relays)
+            relay_node = next(n for n in nodes if n.node_id == relay.node_id)
+            result["killed_relay"] = relay.node_id_hex
+            await relay_node.stop()
+            result["injected"] = True
+            started = time.monotonic()
+            payload = f"recover-{attempt}".encode()
+            try:
+                resp = await secure.send_message(payload)
+                result["response"] = resp[:64].decode("utf-8", "replace")
+                new_route = initiator._tunnel_routes.get(secure.tunnel_id)
+                result["new_tunnel_id"] = secure.tunnel_id.hex()
+                result["new_route"] = [
+                    h.node_id_hex for h in new_route.hops
+                ] if new_route else []
+                result["recovered"] = (
+                    resp == b"delivered:" + payload
+                    and old_tunnel != secure.tunnel_id
+                    and new_route is not None
+                    and new_route.state == TunnelState.ACTIVE
+                    and new_route.relay_count >= relay_count
+                    and relay.node_id_hex not in result["new_route"]
+                )
+            finally:
+                result["recovery_duration"] = time.monotonic() - started
+        except Exception as exc:
+            result["error"] = repr(exc)
+        finally:
+            if result["injected"]:
+                await relay_node.start()
+            if secure is not None:
+                await initiator.close_secure_tunnel(secure)
+        results.append(result)
     return results
 
 
@@ -378,10 +380,7 @@ async def _message_series(
 ) -> list[dict]:
     if len(nodes) < relay_count + 2:
         return []
-    initiator = secrets.choice(nodes)
-    destination = secrets.choice(
-        [n for n in nodes if n is not initiator]
-    )
+    initiator, destination = random.sample(nodes, 2)
     try:
         secure = await initiator.open_secure_tunnel(
             destination.self_contact(), relay_count=relay_count
@@ -390,26 +389,29 @@ async def _message_series(
         return [{"error": str(e)}]
 
     results: list[dict] = []
-    for i in range(count):
-        payload = f"msg-{i}-{secrets.token_hex(4)}".encode()
-        started = time.monotonic()
-        try:
-            resp = await secure.send_message(payload)
-            ok = resp == b"delivered:" + payload
-            results.append({
-                "i": i,
-                "ok": ok,
-                "duration": time.monotonic() - started,
-                "response_len": len(resp),
-                "resp_preview": resp[:60].decode("utf-8", "replace") if not ok else "",
-            })
-        except Exception as e:
-            results.append({
-                "i": i,
-                "ok": False,
-                "duration": time.monotonic() - started,
-                "error": repr(e),
-            })
+    try:
+        for i in range(count):
+            payload = f"msg-{i}-{secrets.token_hex(4)}".encode()
+            started = time.monotonic()
+            try:
+                resp = await secure.send_message(payload)
+                ok = resp == b"delivered:" + payload
+                results.append({
+                    "i": i,
+                    "ok": ok,
+                    "duration": time.monotonic() - started,
+                    "response_len": len(resp),
+                    "resp_preview": resp[:60].decode("utf-8", "replace") if not ok else "",
+                })
+            except Exception as e:
+                results.append({
+                    "i": i,
+                    "ok": False,
+                    "duration": time.monotonic() - started,
+                    "error": repr(e),
+                })
+    finally:
+        await initiator.close_secure_tunnel(secure)
     return results
 
 
@@ -425,28 +427,58 @@ async def _no_seed_check(nodes: list[Node], plan) -> dict:
     if len(survivors) < 2:
         return {"skipped": True, "reason": "not enough survivors"}
 
-    await seed_node.stop()
+    # Publish a fresh record on the still-connected network. Choose an
+    # uncached reader before disconnecting the seed to test genuine lookup.
+    value_result = {"found": False}
+    reader = None
+    key = None
+    owner = random.choice(survivors)
+    try:
+        alias = "seed-check-" + secrets.token_hex(8)
+        record = build_record(
+            node_id=owner.node_id,
+            identity_public_key=owner.identity.public_key_bytes(),
+            addresses=[f"{owner.host}:{owner.port}"],
+            sequence_number=1,
+            ttl=180,
+            private_key=owner.identity.private_key,
+            alias=alias,
+        )
+        key = record_key_for_alias(alias)
+        await owner.put_record(record)
+        readers = [n for n in survivors if n is not owner and n.store.get(key) is None]
+        if not readers:
+            raise RuntimeError("no uncached reader for FIND_VALUE")
+        reader = random.choice(readers)
+        value_result.update({"key": key.hex(), "reader": reader.node_id.hex(),
+                             "owner": owner.node_id.hex()})
+    except Exception as exc:
+        value_result["error"] = repr(exc)
 
+    await seed_node.stop()
     success = 0
-    total = 0
-    for _ in range(10):
-        initiator = secrets.choice(survivors)
-        target = secrets.choice(survivors)
-        if initiator is target:
-            continue
-        total += 1
+    total = 10
+    for _ in range(total):
+        initiator, target = random.sample(survivors, 2)
         try:
             result, _ = await initiator.lookup_node(target.node_id)
             if target.node_id in {c.node_id for c in result}:
                 success += 1
         except Exception:
             pass
+    if reader is not None and key is not None:
+        try:
+            got = await reader.get_record(key)
+            value_result["found"] = got is not None and got.node_id == owner.node_id
+        except Exception as exc:
+            value_result["error"] = repr(exc)
 
     return {
         "seed_stopped": seed_hex,
         "total": total,
         "success": success,
-        "success_rate": success / total if total else 0.0,
+        "success_rate": success / total,
+        "find_value": value_result,
     }
 
 
@@ -455,8 +487,11 @@ async def run(
     n: int,
     scheme: str,
     lookup_count: int,
+    seed: int | None = None,
 ) -> Path:
     cfg = load_config(cfg_path)
+    seed = seed if seed is not None else secrets.randbits(64)
+    random.seed(seed)
     logging.basicConfig(level=cfg.logging.level, format=cfg.logging.format)
 
     run_dir = new_run_dir(
@@ -465,7 +500,7 @@ async def run(
     print(f"Каталог прогона: {run_dir}")
 
     nodes, plan, startup_duration = await _start_network(
-        cfg_path, n, run_dir
+        cfg_path, n, run_dir, scheme
     )
     try:
         relay_failures_count = (
@@ -491,7 +526,6 @@ async def run(
             nodes, count=relay_failures_count, relay_count=cfg.tunnel.relay_count
         )
 
-        no_seed = await _no_seed_check(nodes, plan)
         store_failures = await _store_failure_series(
             nodes, count=store_failures_count
         )
@@ -501,6 +535,7 @@ async def run(
                 "total_contacts": len(node.routing.routing),
                 "buckets": node.routing.routing.buckets_info(),
             }
+        no_seed = await _no_seed_check(nodes, plan)
     finally:
         for node in nodes:
             try:
@@ -510,12 +545,14 @@ async def run(
 
     manifest = {
         "scheme": scheme,
+        "seed": seed,
         "n": n,
         "k": cfg.dht.k,
         "alpha": cfg.dht.alpha,
         "replication_factor": cfg.dht.replication_factor,
         "config_file": str(cfg_path),
         "startup_duration": startup_duration,
+        "cold_convergence_duration": startup_duration + convergence["duration"],
         "node_ids": [c.node_id_hex for c in [node.self_contact() for node in nodes]],
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "lookup_count_target": lookup_count,
@@ -554,16 +591,19 @@ async def run(
         "criterion_80pct": nondegeneracy["criterion_80pct"],
         "sample_lookups_found": nondegeneracy["sample_lookups_found"],
         "sample_lookups_count": nondegeneracy["sample_lookups_count"],
+        "sample_criterion_met": nondegeneracy["sample_criterion_met"],
         "lookups_success_rate": (
             sum(1 for r in lookups if r.get("found")) / len(lookups)
             if lookups else 0.0
         ),
         "lookup_duration": _summary(lookup_durations),
+        "store_failure_injections": sum(bool(r.get("injected")) for r in store_failures),
         "store_failure_success_rate": (
             sum(1 for r in store_failures if r.get("found_after_failure"))
             / len(store_failures)
             if store_failures else 0.0
         ),
+        "relay_failure_injections": sum(bool(r.get("injected")) for r in relay_failures),
         "relay_failure_recovery_rate": (
             sum(1 for r in relay_failures if r.get("recovered"))
             / len(relay_failures)
@@ -576,6 +616,7 @@ async def run(
         ),
         "message_duration": _summary(message_durations),
         "no_seed_success_rate": no_seed.get("success_rate", 0.0),
+        "no_seed_find_value": no_seed.get("find_value", {}).get("found", False),
     }
     write_json(run_dir / "summary.json", summary)
 
@@ -588,12 +629,17 @@ async def run(
           f"({summary['contacts_below_n_minus_1_ratio'] * 100:.1f}%)")
     print(f"Контрольные lookup, где цель не была известна: "
           f"{summary['sample_lookups_found']}/{summary['sample_lookups_count']}")
+    print(f"Критерий 30 многопереходных lookup: "
+          f"{'да' if summary['sample_criterion_met'] else 'нет'}")
     print(f"Lookup успех: {summary['lookups_success_rate'] * 100:.1f}%")
-    print(f"Отказ хранителя: {summary['store_failure_success_rate'] * 100:.1f}%")
+    print(f"Отказ хранителя: {summary['store_failure_success_rate'] * 100:.1f}% "
+          f"(инъекций: {summary['store_failure_injections']}/{store_failures_count})")
     print(f"Восстановление после отказа ретранслятора: "
-          f"{summary['relay_failure_recovery_rate'] * 100:.1f}%")
+          f"{summary['relay_failure_recovery_rate'] * 100:.1f}% "
+          f"(инъекций: {summary['relay_failure_injections']}/{relay_failures_count})")
     print(f"Передача сообщений: {summary['message_success_rate'] * 100:.1f}%")
     print(f"Работа без seed: {summary['no_seed_success_rate'] * 100:.1f}%")
+    print(f"FIND_VALUE без seed: {'да' if summary['no_seed_find_value'] else 'нет'}")
     print(f"Результаты: {run_dir}")
     return run_dir
 
@@ -610,7 +656,8 @@ if __name__ == "__main__":
         "--lookups", type=int, default=30,
         help="Число контрольных lookup",
     )
+    parser.add_argument("--seed", type=int, default=None, help="Seed выбора пар и сценариев (не криптографических ключей)")
     args = parser.parse_args()
     cfg = load_config(args.config)
     scheme = args.scheme if args.scheme else cfg.bootstrap.scheme
-    asyncio.run(run(args.config, args.n, scheme, args.lookups))
+    asyncio.run(run(args.config, args.n, scheme, args.lookups, args.seed))

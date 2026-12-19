@@ -25,6 +25,7 @@ class LookupStats:
     errors: int = 0
     duration: float = 0.0
     candidates_seen: int = 0
+    queried_by_iteration: list[list[str]] = field(default_factory=list)
     result: list[Contact] = field(default_factory=list)
 
 
@@ -84,6 +85,7 @@ class IterativeLookup:
             )
 
             stats.iterations += 1
+            stats.queried_by_iteration.append([e.contact.node_id_hex for e in batch])
 
             for r in results:
                 stats.rpc_count += 1
